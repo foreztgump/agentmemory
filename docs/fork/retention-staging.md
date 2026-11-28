@@ -3,7 +3,7 @@
 Date: 2026-11-27. Code: `disk` at f188861 (slices 1 to 10 merged). Scripts: `bench/fork/retention/`.
 Plan row: [retention-architecture.md](retention-architecture.md), slice 12.
 
-Result in one line: **R1 passes. R12 fails on f188861 and passes with a one-line fix. R9 passes (forced). Restore under the lease passes. The pin passes, but R3 (the vector coming back) could not be proven on a keyword-only replica. The grace check passes at 23 h; the 25 h check is pending (Part 2).**
+Result in one line: **R1 passes. R12 fails on f188861 and passes with a one-line fix. R9 passes (forced). Restore under the lease passes. The pin passes, but R3 (the vector coming back) could not be proven on a keyword-only replica. The grace check passes at 23 h and, by a manual purge, at 25 h, but the daily purge timer failed on the full vault (TEE-1498).**
 
 | Item | Result |
 |---|---|
@@ -13,7 +13,7 @@ Result in one line: **R1 passes. R12 fails on f188861 and passes with a one-line
 | 4. R9 forced loss | **Pass, but only by forcing it.** The recall check's own accesses protect the evidence, so the sweep never moves it. After the access logs were deleted, the run restored itself. The first attempt's in-sweep restore died at its start. |
 | 5. Restore of a full run | **Pass.** 78,023 and 78,026 entries in 496 s and 683 s. The lease was beaten every 2 to 5 s, and no other owner took it. |
 | 6. Pin on a demoted memory | **Pass for the keyword path.** Back in Qdrant, 0 embedding calls. The vector was not restored: see "R3 is not proven here". |
-| 7. Grace check | **23 h passes** (2026-11-28T21:11Z): purge does nothing before the grace ends, group A restores, group B stays vaulted. 25 h check pending. Run `ret_mwzimb9x_ea6167a7991d`, `closedAt` 2026-11-27T22:06:58.528Z. |
+| 7. Grace check | **23 h passes** (2026-11-28T21:11Z): purge does nothing before the grace ends, group A restores, group B stays vaulted. **25 h: the timer fails, a manual purge passes.** The daily tick at ~22:08Z failed listing the 77,959-key vault (`LIST_KEYS_ERROR ... timed out`, TEE-1498). The manual purge at 23:14Z removed group B everywhere in ~5.5 min, and group A stayed live. Run `ret_mwzimb9x_ea6167a7991d`, `closedAt` 2026-11-27T22:06:58.528Z. |
 
 ## Findings that need a decision
 
@@ -35,6 +35,7 @@ Result in one line: **R1 passes. R12 fails on f188861 and passes with a one-line
 6. **Stage C does nothing on buddy as it stands.** A memory with no row in `mem:retention` is never cold, and nothing computes the scores: `mem::retention-score` is registered but no route, tool or timer calls it. Buddy has none. For this run the function was triggered once with `lambda` 0.03 (upstream's 0.01 leaves one memory below the 0.15 cold score). Buddy also has no superseded memory and none with `forgetAfter`, so **stages S and X were not exercised at full size**.
 7. **The production windows move nothing on buddy.** The windows count project-active days, and buddy's projects have few: `cath-alert` 7, `plus-one-engine` 51, `t00th1e55` 18 (the rest 6 or fewer). `trim:14,obs:30` plans 0 rows. The proof used `trim:2,obs:4,sup:4,cold:4`, which plans 87,935 observations (24.6%).
 8. **Only 1,327 of 3,094 sessions seal.** No summary 1,258, summary out of date 483, active 26. The rest of the store is invisible to retention.
+9. **The daily purge timer failed on the grace run (TEE-1498).** Its listing of the 77,959-key vault timed out against the adapter's 500 ms reply limit, and a failed tick waits 24 h. A manual purge passed. See the 25 h result in Part 2.
 
 ## R3 is not proven here
 
@@ -223,7 +224,22 @@ R=ret_mwzimb9x_ea6167a7991d
 5. A purged observation leaves a tombstone: `mem:retention:tombstones` grows by the O entries purged (about 35,754). Memories (the 62 demoted) are never purged: `mem:retention:demoted` keeps its records.
 6. The sample's search: `rest.ts POST /agentmemory/smart-search '{"query":"<a title from grace.json>","limit":10}'` does not return a group B id.
 
-**Tear down** after the 25 h check: `bench/fork/retention/stage.sh down`, then `rm -rf /tmp/am-replica.lock`.
+**25 h result, run 2026-11-28T23:13 to 23:25Z: the purge timer fails (finding 9, TEE-1498); after a manual purge every other step passes.** The containers had been up 25 h with no restart.
+
+| Step | Got |
+|---|---|
+| 1. Timer | **Fail.** At 23:13Z: `purgedAt null`, `held 77959`, no `retention_purge` audit entry. The tick did fire: `agentmemory.log` (in the data volume, not `docker logs`) has `retention purge tick failed: invocation_failed: handler error: LIST_KEYS_ERROR: Failed to list keys: Failed to list keys from Redis: timed out`, logged at ~22:08Z. The next tick would be 24 h later. |
+| 1. Manual purge (fallback) | `rest.ts POST /agentmemory/retention/purge` at 23:14:11Z answered 504 after 180 s and ran on. `purgedAt` 2026-11-28T23:14:11.761Z, `held 0` by 23:19:42Z; audit `retention_purge` at 23:19:27Z, "grace period of 1 day(s) elapsed". |
+| Purge memory peak (`purge-mem.tsv`, 294 samples) | agentmemory anon 474, current 618 MiB; Kvrocks anon 602, current 1,279 MiB; Qdrant anon 386, current 513 MiB. No OOM kill. |
+| 2. Group B | `inVault 0 of 5`; each `liveRow false`, `inVault false`, `locator false`, `purgeTombstone true`, `qdrantPoint tombstoned` |
+| 3. Group A | `inVault 0 of 5`; each `liveRow true`, `qdrantPoint live`, `purgeTombstone false` |
+| 4. Vault | `perRun` empty, run row `phase done`, `held 0`. Observations: baseline 357,592, live 321,838 (321,833 + 5 restored), so 35,754 purged for good. vault-check flags "conservation of observations fails", as expected after a purge. Memories 760 = 760. `liveAndVaultedStageOSX 0` |
+| 5. Tombstones | `mem:retention:tombstones` 35,754 (= O entries purged); `mem:retention:demoted` 62 (kept); `mem:retention:items` 0 |
+| 6. Search | smart-search on each group B title (5 queries, 10 results each): no group B id returned |
+
+**Finding 9: the daily purge cannot be relied on for a vault of this size (TEE-1498).** The purge pages a run's vault, and the first step is one HKEYS over the whole vault scope. iii's redis adapter fails any reply slower than 500 ms, and HKEYS at up to 5.9 µs per key cold puts 78k keys at about 460 ms, right at the edge (`src/fork/kv/redis-replies.ts` puts the hard ceiling near 85k). The state layer had warned the scope was "nearing the adapter's reply limit". The manual call minutes later passed, so the failure is intermittent at buddy's size. On main's larger data it would fail every time. A failed tick is only logged and waits 24 h. The fix has to land before slice 13.
+
+**Tear down** after the 25 h check: `bench/fork/retention/stage.sh down`, then `rm -rf /tmp/am-replica.lock`. Done 2026-11-28 after the 25 h check.
 
 Not covered by this slice (listed in the architecture notes, still open): the facet scan cost per page of a purge, purge against a live image store (the buddy store has no image files), a sweep timer that meets a purge's lease, the purge's memory peak over a full vault (Part 2 can sample it), and the S and X stages at full size.
 
