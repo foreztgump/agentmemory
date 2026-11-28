@@ -3,7 +3,7 @@
 Date: 2026-11-27. Code: `disk` at f188861 (slices 1 to 10 merged). Scripts: `bench/fork/retention/`.
 Plan row: [retention-architecture.md](retention-architecture.md), slice 12.
 
-Result in one line: **R1 passes. R12 fails on f188861 and passes with a one-line fix. R9 passes (forced). Restore under the lease passes. The pin passes, but R3 (the vector coming back) could not be proven on a keyword-only replica. The 23 h and 25 h grace check is running (Part 2).**
+Result in one line: **R1 passes. R12 fails on f188861 and passes with a one-line fix. R9 passes (forced). Restore under the lease passes. The pin passes, but R3 (the vector coming back) could not be proven on a keyword-only replica. The grace check passes at 23 h; the 25 h check is pending (Part 2).**
 
 | Item | Result |
 |---|---|
@@ -13,7 +13,7 @@ Result in one line: **R1 passes. R12 fails on f188861 and passes with a one-line
 | 4. R9 forced loss | **Pass, but only by forcing it.** The recall check's own accesses protect the evidence, so the sweep never moves it. After the access logs were deleted, the run restored itself. The first attempt's in-sweep restore died at its start. |
 | 5. Restore of a full run | **Pass.** 78,023 and 78,026 entries in 496 s and 683 s. The lease was beaten every 2 to 5 s, and no other owner took it. |
 | 6. Pin on a demoted memory | **Pass for the keyword path.** Back in Qdrant, 0 embedding calls. The vector was not restored: see "R3 is not proven here". |
-| 7. Grace check | **Started.** Run `ret_mwzimb9x_ea6167a7991d`, `closedAt` 2026-11-27T22:06:58.528Z. |
+| 7. Grace check | **23 h passes** (2026-11-28T21:11Z): purge does nothing before the grace ends, group A restores, group B stays vaulted. 25 h check pending. Run `ret_mwzimb9x_ea6167a7991d`, `closedAt` 2026-11-27T22:06:58.528Z. |
 
 ## Findings that need a decision
 
@@ -203,6 +203,16 @@ R=ret_mwzimb9x_ea6167a7991d
 2. Purge does nothing: `bench/fork/retention/stage.sh run bench/fork/retention/rest.ts POST /agentmemory/retention/purge '{"dryRun":false}'` gives `purged 0`, `runsEmptied 0`, `restoredBack 0`, `dropped 0`. (The run is not due yet, so it takes no lease.)
 3. `…/report.ts --run $R` gives `held 77964`, `purgedAt null`.
 4. Group A restores: `…/refs-restore.ts --file /private/grace.json --group A` gives status 200 and `restored 5`. Then `…/refs-check.ts --file /private/grace.json --group A` gives `liveRow true`, `inVault false`, `qdrantPoint live`. `report.ts --run $R` now gives `held 77959`.
+
+**23 h result, run 2026-11-28T21:11 to 21:14Z (23 h 4 min after `closedAt`): pass on every step.** Agentmemory, Qdrant and Kvrocks had been up 23 h with no restart, so the purge timer was not moved. The client container reported `unhealthy` but ran every script.
+
+| Step | Got |
+|---|---|
+| 1. Refs held | `inVault 10 of 10`; each: `liveRow false`, `locator true`, `purgeTombstone false`, `qdrantPoint tombstoned` |
+| 2. Purge | 200 in 76 ms, `kind done`: `purged 0`, `runsEmptied 0`, `restoredBack 0`, `dropped 0`, `deferred 0` |
+| 3. Report | `held 77964`, `purgedAt null`, `graceEndsAt` 2026-11-28T22:06:58.528Z |
+| 4. Group A restore | 200, `restored 5`, `keptLive 0`, `reembedNeeded 0`, `deferred 0`. Group A: `inVault 0 of 5`; each `liveRow true`, `inVault false`, `locator false`, `qdrantPoint live`. Report: `held 77959` |
+| Group B (extra) | `inVault 5 of 5`; each `liveRow false`, `locator true`, `purgeTombstone false`, `qdrantPoint tombstoned` |
 
 **At 25 h: 2026-11-28T23:06:58Z (15:06:58 PST). The purge must have removed group B everywhere.**
 
