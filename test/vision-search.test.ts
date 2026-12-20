@@ -97,6 +97,21 @@ describe("vision-search", () => {
     expect(res.error).toMatch(/not registered/);
   });
 
+  it("discards an embedding that finishes after its image was evicted", async () => {
+    await seedRef(LOGIN_REF);
+    const embed = vi.spyOn(fakeProvider, "embedImage").mockImplementationOnce(async () => {
+      await kv.delete(KV.imageRefs, LOGIN_REF);
+      return unit([1, 0.1, 0]);
+    });
+    try {
+      expect(await visionEmbed({ imageRef: LOGIN_REF })).toMatchObject({ success: false });
+      expect(await visionSearch({ queryText: "login" })).toMatchObject({ success: true, results: [], total: 0 });
+      expect(await visionSearch({ queryImageRef: LOGIN_REF })).toMatchObject({ success: false });
+    } finally {
+      embed.mockRestore();
+    }
+  });
+
   it("text query ranks the matching image first", async () => {
     for (const r of [LOGIN_REF, DASH_REF, OTHER_REF]) await seedRef(r);
     await visionEmbed({ imageRef: LOGIN_REF });

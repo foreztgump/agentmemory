@@ -58,6 +58,7 @@ export const KV = {
   retentionScores: "mem:retention",
   accessLog: "mem:access",
   imageRefs: "mem:image-refs",
+  imageEvictedRefs: "mem:image-evicted-refs",
   imageEmbeddings: "mem:image-embeddings",
   slots: "mem:slots",
   globalSlots: "mem:slots:global",

@@ -3,6 +3,7 @@ import { join, resolve, sep } from "node:path";
 import { existsSync } from "node:fs";
 import { mkdir, writeFile, unlink, utimes, stat } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { withKeyedLock } from "../state/keyed-mutex.js";
 
 export const IMAGES_DIR = join(homedir(), ".agentmemory", "images");
 
@@ -18,11 +19,18 @@ export function isManagedImagePath(filePath: string): boolean {
   return resolved.startsWith(normalizedImagesDir + sep) || resolved === normalizedImagesDir;
 }
 
+export function imageRefLockKey(filePath: string): string {
+  return `imgRef:${filePath}`;
+}
+
 function contentHash(data: string): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
-export async function saveImageToDisk(base64Data: string): Promise<{ filePath: string; bytesWritten: number }> {
+export async function saveImageToDisk(
+  base64Data: string,
+  retain?: (filePath: string) => Promise<void>,
+): Promise<{ filePath: string; bytesWritten: number }> {
   if (!base64Data) return { filePath: "", bytesWritten: 0 };
 
   if (!existsSync(IMAGES_DIR)) {
@@ -48,16 +56,16 @@ export async function saveImageToDisk(base64Data: string): Promise<{ filePath: s
   const hash = contentHash(cleanBase64);
   const filePath = join(IMAGES_DIR, `${hash}.${ext}`);
 
-  if (existsSync(filePath)) {
-    return { filePath, bytesWritten: 0 };
-  }
-
-  const buffer = Buffer.from(cleanBase64, "base64");
-  await writeFile(filePath, buffer);
-
-  const s = await stat(filePath);
-
-  return { filePath, bytesWritten: s.size };
+  return withKeyedLock(imageRefLockKey(filePath), async () => {
+    let bytesWritten = 0;
+    if (!existsSync(filePath)) {
+      const buffer = Buffer.from(cleanBase64, "base64");
+      await writeFile(filePath, buffer);
+      bytesWritten = buffer.length;
+    }
+    await retain?.(filePath);
+    return { filePath, bytesWritten };
+  });
 }
 
 export async function deleteImage(filePath: string | undefined): Promise<{ deletedBytes: number }> {

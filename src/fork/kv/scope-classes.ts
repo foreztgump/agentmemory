@@ -64,6 +64,7 @@ export const SCOPE_CLASS = {
   retentionScores: "paged-only",
   accessLog: "paged-only",
   imageRefs: "paged-only",
+  imageEvictedRefs: "paged-only",
   imageEmbeddings: "paged-only",
   slots: "bounded",
   globalSlots: "bounded",
