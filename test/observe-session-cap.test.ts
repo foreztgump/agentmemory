@@ -174,7 +174,7 @@ describe("session observation cap evicts instead of refusing", () => {
     expect(releasedImageRefs).toEqual(["/tmp/agentmemory-test/img.png"]);
   });
 
-  it("evicts down to the cap when the session is already above it", async () => {
+  it("evicts one row per capture when an import left the session above the cap", async () => {
     const { sdk, kv } = await setup(2);
     await seed(kv, [
       { id: "obs_a", importance: 1, ts: "2026-01-01T00:00:00.000Z" },
@@ -186,9 +186,9 @@ describe("session observation cap evicts instead of refusing", () => {
     const result = await observeOnce(sdk, "over the cap");
 
     const ids = storedIds(kv);
-    expect(ids).toHaveLength(2);
-    expect(ids).toContain("obs_d");
-    expect(ids).toContain(result.observationId);
+    expect(ids).toHaveLength(4);
+    expect(ids).not.toContain("obs_a");
+    expect(ids).toEqual(expect.arrayContaining(["obs_b", "obs_c", "obs_d", result.observationId]));
   });
 
   it("moves to the next candidate when a delete fails and keeps the cap", async () => {
@@ -213,7 +213,7 @@ describe("session observation cap evicts instead of refusing", () => {
     expect(removedFromBm25).toEqual(["obs_next"]);
   });
 
-  it("keeps the incoming write and retries eviction later when no row can be evicted", async () => {
+  it("keeps the incoming write when no row can be evicted, and holds that size afterwards", async () => {
     const { sdk, kv } = await setup(1);
     await seed(kv, [{ id: "obs_stuck", importance: 1, ts: "2026-01-01T00:00:00.000Z" }]);
     const realDelete = kv.delete.bind(kv);
@@ -230,7 +230,7 @@ describe("session observation cap evicts instead of refusing", () => {
     kv.delete = realDelete;
     const next = await observeOnce(sdk, "after recovery");
 
-    expect(storedIds(kv)).toEqual([next.observationId!]);
+    expect(storedIds(kv).sort()).toEqual([result.observationId!, next.observationId!].sort());
   });
 
   it("evicts nothing when the incoming write fails", async () => {

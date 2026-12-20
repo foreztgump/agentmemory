@@ -15,8 +15,6 @@ const DEFAULT_IMPORTANCE = 5;
 /** One scan serves this share of the cap in captures, at most WINDOW_MAX of them. */
 const WINDOW_DIVISOR = 20;
 const WINDOW_MAX = 250;
-/** A session far over its cap shrinks over several captures, so no capture waits on thousands of deletes. */
-export const MAX_EVICTIONS_PER_CAPTURE = 100;
 /** Scans one capture may run: one to refill the queue, one more when rows it chose could not be taken. */
 const MAX_SCANS_PER_CAPTURE = 2;
 const SESSIONS_REMEMBERED = 64;
@@ -50,7 +48,7 @@ function without(totals: SessionSourceTotals, rows: CompressedObservation[]): Se
 }
 
 export interface CapEviction {
-  /** Rows the capture must displace to land at the cap. */
+  /** Rows the capture displaces: one, so a session never shrinks, including one an import left over its cap. */
   readonly needed: number;
   /** The rows chosen before the capture is stored, so its source is budgeted against what will remain. */
   readonly planned: readonly CompressedObservation[];
@@ -87,7 +85,7 @@ export class SessionCapEvictor {
   /** Null when the session has room. */
   async plan(sessionId: string, incomingId: string, rows: number): Promise<CapEviction | null> {
     if (rows < this.cap) return null;
-    const needed = Math.min(rows - this.cap + 1, MAX_EVICTIONS_PER_CAPTURE);
+    const needed = 1;
     const candidates = this.candidates(sessionId, incomingId, needed);
     const planned = await this.take(candidates, sessionId, needed);
     return {
