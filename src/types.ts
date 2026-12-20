@@ -751,7 +751,8 @@ export interface AuditEntry {
     | "retention_restore"
     | "retention_purge"
     | "retention_demote"
-    | "retention_pin";
+    | "retention_pin"
+    | "memory_project_infer";
   userId?: string;
   functionId: string;
   targetIds: string[];

@@ -1834,7 +1834,7 @@ export function registerApiTriggers(
 
   sdk.registerFunction("api::migrate",
     async (
-      req: HttpRequest<{ dbPath?: string; step?: string; dryRun?: boolean }>,
+      req: HttpRequest<{ dbPath?: string; step?: string; dryRun?: unknown; source?: unknown }>,
     ): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
@@ -1854,6 +1854,7 @@ export function registerApiTriggers(
           ...(req.body.step !== undefined && { step: req.body.step }),
           ...(req.body.dbPath !== undefined && { dbPath: req.body.dbPath }),
           ...(req.body.dryRun !== undefined && { dryRun: req.body.dryRun }),
+          ...(req.body.source !== undefined && { source: req.body.source }),
         },
       });
       return { status_code: 200, body: result };

@@ -14,6 +14,7 @@ import type {
 } from "../types.js";
 import { logger } from "../logger.js";
 import { confinePath } from "./path-guard.js";
+import { backfillMemoryProjects } from "../fork/memory-project-backfill.js";
 
 const ALLOWED_DIRS = [resolve(homedir(), ".agentmemory")];
 
@@ -86,13 +87,23 @@ export async function inferMemoryProjects(
 
 export function registerMigrateFunction(sdk: IIIClient, kv: StateKV): void {
   sdk.registerFunction("mem::migrate",
-    async (data: { dbPath?: string; step?: string; dryRun?: boolean }) => {
+    async (data: { dbPath?: string; step?: string; dryRun?: unknown; source?: unknown }) => {
       // In-place KV migration steps (no SQLite dependency).
       if (data.step === "infer-memory-projects") {
+        if (data.dryRun !== undefined && typeof data.dryRun !== "boolean") {
+          return { success: false, error: "dryRun must be a boolean" };
+        }
         const dryRun = data.dryRun ?? false;
-        logger.info("Migration step: infer-memory-projects", { dryRun });
-        const result = await inferMemoryProjects(kv, dryRun);
-        return { success: true, step: "infer-memory-projects", ...result };
+        const source: unknown = data.source === undefined ? "sessions" : data.source;
+        if (source !== "sessions" && source !== "content") {
+          return { success: false, error: 'source must be "sessions" or "content"' };
+        }
+        logger.info("Migration step: infer-memory-projects", { dryRun, source });
+        const result =
+          source === "content"
+            ? await backfillMemoryProjects(kv, dryRun)
+            : await inferMemoryProjects(kv, dryRun);
+        return { success: true, step: "infer-memory-projects", source, ...result };
       }
 
       if (!data.dbPath) {
