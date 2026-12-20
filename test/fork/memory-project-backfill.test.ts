@@ -167,6 +167,39 @@ describe("backfillMemoryProjects durability and scope", () => {
     expect((store.get(KV.memories)!.get("mem_stale") as Memory).project).toBeUndefined();
   });
 
+  it("skips a memory superseded between plan and write", async () => {
+    const { kv, mock, store } = makeKV();
+    await seed(kv, [scoped, target]);
+    mock.get.mockImplementation(async <T>(scope: string, key: string): Promise<T | null> => {
+      const row = store.get(scope)?.get(key) as Memory | undefined;
+      return (row && key === "mem_target" ? { ...row, isLatest: false } : row ?? null) as T | null;
+    });
+
+    const result = await backfillMemoryProjects(kv, false);
+
+    expect(result).toMatchObject({ updated: 0, raced: 1 });
+    expect((store.get(KV.memories)?.get("mem_target") as Memory).project).toBeUndefined();
+  });
+
+  it("fails loudly and logs the unaudited writes when the audit itself cannot be written", async () => {
+    const { kv, mock, store } = makeKV();
+    await seed(kv, [scoped, target]);
+    const realSet = mock.set.getMockImplementation()!;
+    mock.set.mockImplementation(async <T>(scope: string, key: string, data: T): Promise<T> => {
+      if (scope.startsWith("mem:audit")) throw new Error("audit store down");
+      return realSet(scope, key, data) as Promise<T>;
+    });
+    const { logger } = await import("../../src/logger.js");
+
+    await expect(backfillMemoryProjects(kv, false)).rejects.toThrow("audit store down");
+
+    expect((store.get(KV.memories)?.get("mem_target") as Memory).project).toBe("propvision");
+    expect(logger.error).toHaveBeenCalledWith(
+      expect.stringContaining("unaudited"),
+      expect.objectContaining({ assignments: [expect.objectContaining({ id: "mem_target", project: "propvision" })] }),
+    );
+  });
+
   it("counts a memory that gained a project between plan and write as raced", async () => {
     const { kv, mock, store } = makeKV();
     await seed(kv, [scoped, target]);

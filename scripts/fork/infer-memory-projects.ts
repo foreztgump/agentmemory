@@ -6,9 +6,9 @@
 //
 // Usage:
 //   npx tsx scripts/fork/infer-memory-projects.ts --memories memories.json \
-//     [--out report.md] [--leftovers leftovers.tsv] [--sample 20] [--min-precision 0.98]
+//     [--out report.md] [--leftovers leftovers.tsv] [--sample 20]
 //
-// Exits 1 when a rule's holdout precision is under --min-precision, so a rule that decays fails loudly.
+// Exits 1 when a rule's holdout precision is under the server minimum (MIN_HOLDOUT_PRECISION), so a rule that decays fails loudly.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
@@ -16,6 +16,7 @@ import {
   RULE_DESCRIPTIONS,
   RULE_ORDER,
   enforceHoldout,
+  MIN_HOLDOUT_PRECISION,
   extractKeys,
   leaveOneOutHoldout,
   planBackfill,
@@ -34,17 +35,16 @@ const { values: args } = parseArgs({
     out: { type: "string" },
     leftovers: { type: "string" },
     sample: { type: "string", default: "20" },
-    "min-precision": { type: "string", default: "0.98" },
   },
 });
 if (!args.memories) {
-  console.error("usage: infer-memory-projects.ts --memories <file> [--out report.md] [--leftovers leftovers.tsv] [--sample 20] [--min-precision 0.98]");
+  console.error("usage: infer-memory-projects.ts --memories <file> [--out report.md] [--leftovers leftovers.tsv] [--sample 20]");
   process.exit(2);
 }
 const sampleSize = Number(args.sample);
-const minPrecision = Number(args["min-precision"]);
-if (!Number.isInteger(sampleSize) || sampleSize < 0 || !(minPrecision > 0 && minPrecision <= 1)) {
-  console.error("--sample must be a non-negative integer and --min-precision a number in (0, 1]");
+const minPrecision = MIN_HOLDOUT_PRECISION;
+if (!Number.isInteger(sampleSize) || sampleSize < 0) {
+  console.error("--sample must be a non-negative integer");
   process.exit(2);
 }
 
@@ -83,7 +83,7 @@ function countBy<T>(items: readonly T[], key: (item: T) => string): Array<[strin
 }
 
 const holdout = leaveOneOutHoldout(memories);
-const enforced = enforceHoldout(memories, minPrecision);
+const enforced = enforceHoldout(memories);
 const plan = planBackfill(memories, enforced.disabled);
 const unscoped = memories.filter((m) => !m.project);
 const lines: string[] = [];

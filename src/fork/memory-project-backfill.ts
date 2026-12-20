@@ -27,30 +27,42 @@ function tally<K extends string>(counts: Partial<Record<K, number>>, key: K): vo
   counts[key] = (counts[key] ?? 0) + 1;
 }
 
-async function writeBatch(kv: StateKV, batch: readonly Assignment[], written: Assignment[]): Promise<number> {
+async function writeBatch(
+  kv: StateKV,
+  batch: readonly Assignment[],
+  written: Assignment[],
+  counts: { raced: number },
+): Promise<void> {
   const done: Assignment[] = [];
-  let raced = 0;
+  let failure: unknown;
   try {
     for (const assignment of batch) {
       const wrote = await withKeyedLock(MEMORY_LOCK, async () => {
         const fresh = await kv.get<Memory>(KV.memories, assignment.id);
-        if (!fresh || fresh.project) return false;
+        if (!fresh || fresh.project || fresh.isLatest === false) return false;
         await kv.set(KV.memories, fresh.id, { ...fresh, project: assignment.project });
         return true;
       });
       if (wrote) done.push(assignment);
-      else raced++;
+      else counts.raced++;
     }
-  } finally {
-    if (done.length > 0) {
-      await recordAudit(kv, "memory_project_infer", "mem::migrate", done.map((a) => a.id), {
-        source: "content",
-        assignments: done.map(({ id, project, rule }) => ({ id, project, rule })),
+  } catch (error) {
+    failure = error;
+  }
+  for (const assignment of done) written.push(assignment);
+  if (done.length > 0) {
+    const assignments = done.map(({ id, project, rule }) => ({ id, project, rule }));
+    try {
+      await recordAudit(kv, "memory_project_infer", "mem::migrate", done.map((a) => a.id), { source: "content", assignments });
+    } catch (error) {
+      logger.error("Memory project backfill audit failed; these writes are unaudited", {
+        assignments,
+        error: error instanceof Error ? error.message : String(error),
       });
-      for (const assignment of done) written.push(assignment);
+      failure ??= error;
     }
   }
-  return raced;
+  if (failure !== undefined) throw failure;
 }
 
 /**
@@ -67,12 +79,12 @@ export async function backfillMemoryProjects(kv: StateKV, dryRun: boolean): Prom
   const plan = planBackfill(memories, disabled);
 
   const written: Assignment[] = [];
-  let raced = 0;
+  const counts = { raced: 0 };
   if (dryRun) {
     for (const assignment of plan.assignments) written.push(assignment);
   } else {
     for (let start = 0; start < plan.assignments.length; start += AUDIT_BATCH) {
-      raced += await writeBatch(kv, plan.assignments.slice(start, start + AUDIT_BATCH), written);
+      await writeBatch(kv, plan.assignments.slice(start, start + AUDIT_BATCH), written, counts);
     }
   }
 
@@ -88,7 +100,7 @@ export async function backfillMemoryProjects(kv: StateKV, dryRun: boolean): Prom
     skipped: plan.alreadyScoped,
     ambiguous: plan.leftovers.length,
     conflicts: plan.conflicts.length,
-    raced,
+    raced: counts.raced,
     rulesDropped: dropped,
     byRule,
     byProject,

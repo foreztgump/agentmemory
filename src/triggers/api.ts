@@ -1834,7 +1834,7 @@ export function registerApiTriggers(
 
   sdk.registerFunction("api::migrate",
     async (
-      req: HttpRequest<{ dbPath?: string; step?: string; dryRun?: boolean; source?: string }>,
+      req: HttpRequest<{ dbPath?: string; step?: string; dryRun?: unknown; source?: unknown }>,
     ): Promise<Response> => {
       const authErr = checkAuth(req, secret);
       if (authErr) return authErr;
