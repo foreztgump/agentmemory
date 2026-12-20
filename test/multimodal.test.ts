@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, afterAll, afterEach, beforeEach } from "vitest";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { KV } from "../src/state/schema.js";
+import { getSearchRuntime } from "../src/state/search-ports.js";
+import { IMAGES_DIR } from "../src/utils/image-store.js";
+import { mockSdk as createMockSdk } from "./helpers/mocks.js";
 
 vi.mock("iii-sdk", async (importOriginal) => {
   const actual = await importOriginal<typeof import("iii-sdk")>();
@@ -329,6 +334,89 @@ describe("Image Refs", () => {
       (c: any[]) => c[0]?.function_id === "mem::disk-size-delta"
     );
     expect(noOpDeltaCalls.length).toBe(0);
+  });
+});
+
+describe("Image quota cleanup", () => {
+  it("skips unreadable counts and removes the evicted file's parked embedding and disk usage", async () => {
+    const { registerImageQuotaCleanup } = await import("../src/functions/image-quota-cleanup.js");
+    const { registerDiskSizeManager } = await import("../src/functions/disk-size-manager.js");
+    const store = mockKV();
+    const sdk = createMockSdk();
+    const unreadable = join(IMAGES_DIR, "quota-unreadable.png");
+    const held = join(IMAGES_DIR, "quota-held.png");
+    const remove = vi.fn();
+    const runtime = getSearchRuntime();
+    const previousImages = runtime.images;
+    Object.assign(runtime, { images: { remove } });
+    const originalGet = store.get;
+    store.get = async (scope, key) => {
+      if (scope === KV.imageRefs && key === unreadable) throw new Error("ref read unavailable");
+      return originalGet(scope, key);
+    };
+    mkdirSync(IMAGES_DIR, { recursive: true });
+    vi.stubEnv("AGENTMEMORY_IMAGE_STORE_MAX_BYTES", "64");
+    try {
+      const now = Date.now() / 1000;
+      writeFileSync(unreadable, Buffer.alloc(64));
+      writeFileSync(held, Buffer.alloc(64));
+      utimesSync(unreadable, now - 120, now - 120);
+      utimesSync(held, now - 60, now - 60);
+      await store.set(KV.imageRefs, held, 1);
+      await store.set(KV.retentionImageHolds, held, { holders: ["test-holder"], embedding: { imageRef: held } });
+      await store.set(KV.state, "system:currentDiskSize", 128);
+      registerImageQuotaCleanup(sdk as never, store as never);
+      registerDiskSizeManager(sdk as never, store as never);
+
+      expect(await sdk.trigger("mem::image-quota-cleanup")).toMatchObject({ evicted: 1, freedBytes: 64 });
+      expect(existsSync(unreadable)).toBe(true);
+      expect(existsSync(held)).toBe(false);
+      expect(await store.get(KV.retentionImageHolds, held)).toBeNull();
+      expect(remove).toHaveBeenCalledExactlyOnceWith(held);
+      expect(await sdk.trigger("mem::disk-size-delta", { deltaBytes: 0 })).toMatchObject({ currentTotal: 64 });
+    } finally {
+      Object.assign(runtime, { images: previousImages });
+      vi.unstubAllEnvs();
+      rmSync(unreadable, { force: true });
+      rmSync(held, { force: true });
+    }
+  });
+
+  it("preserves an old image that gains a new reference between passes", async () => {
+    const { registerImageQuotaCleanup } = await import("../src/functions/image-quota-cleanup.js");
+    const { saveReferencedImage } = await import("../src/functions/image-refs.js");
+    const store = mockKV();
+    const sdk = createMockSdk({ looseTrigger: true });
+    const image = `data:image/png;base64,${Buffer.alloc(64, 7).toString("base64")}`;
+    const { filePath: refreshed } = await saveReferencedImage(store as never, image);
+    const older = join(IMAGES_DIR, "quota-other.png");
+    const get = store.get;
+    let capturedAgain = false;
+    store.get = async (scope, key) => {
+      if (scope === KV.imageRefs && key === older && !capturedAgain) {
+        capturedAgain = true;
+        await saveReferencedImage(store as never, image);
+      }
+      return get(scope, key);
+    };
+    vi.stubEnv("AGENTMEMORY_IMAGE_STORE_MAX_BYTES", "64");
+    try {
+      const now = Date.now() / 1000;
+      writeFileSync(older, Buffer.alloc(64));
+      utimesSync(refreshed, now - 120, now - 120);
+      utimesSync(older, now - 60, now - 60);
+      await store.set(KV.imageRefs, older, 1);
+      registerImageQuotaCleanup(sdk as never, store as never);
+
+      expect(await sdk.trigger("mem::image-quota-cleanup")).toMatchObject({ evicted: 1, freedBytes: 64 });
+      expect(existsSync(refreshed)).toBe(true);
+      expect(existsSync(older)).toBe(false);
+      expect(await store.get(KV.imageRefs, refreshed)).toBe(2);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(refreshed, { force: true });
+      rmSync(older, { force: true });
+    }
   });
 });
 

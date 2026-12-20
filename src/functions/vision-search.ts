@@ -2,10 +2,11 @@ import type { IIIClient } from "iii-sdk";
 import type { EmbeddingProvider } from "../types.js";
 import { KV } from "../state/schema.js";
 import { StateKV, collectAll } from "../state/kv.js";
-import { isManagedImagePath } from "../utils/image-store.js";
+import { imageRefLockKey, isManagedImagePath } from "../utils/image-store.js";
 import { recordAudit } from "./audit.js";
 import { logger } from "../logger.js";
 import { getSearchRuntime } from "../state/search-ports.js";
+import { withKeyedLock } from "../state/keyed-mutex.js";
 import { liveImageHits } from "../fork/search/images.js";
 
 interface StoredEmbedding {
@@ -54,8 +55,14 @@ export function registerVisionSearchFunctions(
           sessionId: data.sessionId,
           observationId: data.observationId,
         };
-        await kv.set(KV.imageEmbeddings, data.imageRef, stored);
-        getSearchRuntime().images?.put(stored);
+        const saved = await withKeyedLock(imageRefLockKey(data.imageRef), async () => {
+          const current = await kv.get<number>(KV.imageRefs, data.imageRef);
+          if (!current || Number(current) < 1) return false;
+          await kv.set(KV.imageEmbeddings, data.imageRef, stored);
+          getSearchRuntime().images?.put(stored);
+          return true;
+        });
+        if (!saved) return { success: false, error: "imageRef not registered in mem:image-refs" };
         await recordAudit(kv, "vision_embed", "mem::vision-embed", [data.imageRef], {
           modelName: imageProvider.name,
           dimensions: stored.dimensions,

@@ -3,6 +3,7 @@ import { withKeyedLock } from "../../state/keyed-mutex.js";
 import type { StateKV } from "../../state/kv.js";
 import { KV } from "../../state/schema.js";
 import type { ImageEmbedding } from "../../state/search-ports.js";
+import { imageRefLockKey } from "../../utils/image-store.js";
 import type { RetentionDeps, Satellite } from "./satellites.js";
 import { itemKey } from "./scopes.js";
 import type { VaultEntry } from "./types.js";
@@ -20,8 +21,6 @@ export interface ImageHold {
   readonly embedding?: ImageEmbedding;
 }
 
-const lockOf = (path: string): string => `imgHold:${path}`;
-
 /** One reference per distinct file; a stage T entry holds only `source`, never a row. */
 export function imagePaths(entry: VaultEntry): string[] {
   if (entry.stage === "T") return [];
@@ -37,11 +36,13 @@ const writeHold = (kv: StateKV, path: string, hold: ImageHold): Promise<unknown>
 
 /** The row has left its scope: note the held reference and, when no live row is left on the file, take it out of search. */
 async function holdImage(deps: RetentionDeps, path: string, holder: string): Promise<void> {
-  await withKeyedLock(lockOf(path), async () => {
+  await withKeyedLock(imageRefLockKey(path), async () => {
+    const refCount = Number(await deps.kv.get<number>(KV.imageRefs, path)) || 0;
+    if (refCount <= 0) return;
     const current = await readHold(deps.kv, path);
     const holders = current.holders.includes(holder) ? current.holders : [...current.holders, holder];
     const row = await deps.kv.get<ImageEmbedding>(KV.imageEmbeddings, path);
-    const liveReferrers = (Number(await deps.kv.get<number>(KV.imageRefs, path)) || 0) - holders.length;
+    const liveReferrers = refCount - holders.length;
     const embedding = current.embedding ?? (liveReferrers <= 0 && row ? row : undefined);
     if (holders !== current.holders || embedding !== current.embedding) await writeHold(deps.kv, path, { holders, ...(embedding ? { embedding } : {}) });
     if (!embedding) return;
@@ -52,7 +53,7 @@ async function holdImage(deps: RetentionDeps, path: string, holder: string): Pro
 
 /** The row is live again: its reference is no longer held, and a parked embedding returns to the records and the index. */
 async function returnImage(deps: RetentionDeps, path: string, holder: string): Promise<void> {
-  await withKeyedLock(lockOf(path), async () => {
+  await withKeyedLock(imageRefLockKey(path), async () => {
     const current = await readHold(deps.kv, path);
     if (current.embedding) {
       await deps.kv.set(KV.imageEmbeddings, path, current.embedding);
@@ -65,7 +66,7 @@ async function returnImage(deps: RetentionDeps, path: string, holder: string): P
 
 /** The reference is released for good: purge and forget. The embedding stays parked while another entry still holds the file. */
 async function dropHolder(kv: StateKV, path: string, holder: string): Promise<void> {
-  await withKeyedLock(lockOf(path), async () => {
+  await withKeyedLock(imageRefLockKey(path), async () => {
     const current = await readHold(kv, path);
     if (!current.holders.includes(holder)) return;
     await writeHold(kv, path, { ...current, holders: current.holders.filter((h) => h !== holder) });

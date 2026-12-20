@@ -1,4 +1,6 @@
+import { existsSync } from "node:fs";
 import type { CompressedObservation, HookType, ObservationSource, RawObservation } from "../types.js";
+import { isManagedImagePath } from "../utils/image-store.js";
 import { stripPrivateData } from "./privacy.js";
 
 export const OBSERVATION_SOURCE_MAX_BYTES = 16 * 1024;
@@ -96,6 +98,10 @@ export function withoutObservationSource<T extends CompressedObservation>(observ
 export function rawFromObservationSource(observation: CompressedObservation): RawObservation | null {
   const source = observation.source;
   if (!source || typeof source.hookType !== "string") return null;
+  const imageRef = observation.imageRef ?? observation.imageData;
+  const imageData = typeof imageRef === "string" && (!isManagedImagePath(imageRef) || existsSync(imageRef))
+    ? imageRef
+    : undefined;
   return {
     id: observation.id,
     sessionId: observation.sessionId,
@@ -108,7 +114,7 @@ export function rawFromObservationSource(observation: CompressedObservation): Ra
     assistantResponse: source.assistantResponse,
     raw: source.payload ?? {},
     modality: observation.modality,
-    imageData: observation.imageRef ?? observation.imageData,
+    imageData,
     agentId: observation.agentId,
     origin: observation.origin,
   };

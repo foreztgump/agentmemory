@@ -15,7 +15,8 @@ import { registerTimelineFunction } from "../src/functions/timeline.js";
 import { registerTeamFunction } from "../src/functions/team.js";
 import { registerApiTriggers } from "../src/triggers/api.js";
 import { getSearchIndex, registerSearchFunction, setEmbeddingProvider, setVectorIndex } from "../src/functions/search.js";
-import { createObservationSource, OBSERVATION_SOURCE_MAX_BYTES } from "../src/functions/observation-source.js";
+import { createObservationSource, OBSERVATION_SOURCE_MAX_BYTES, rawFromObservationSource } from "../src/functions/observation-source.js";
+import { IMAGES_DIR } from "../src/utils/image-store.js";
 import { buildSummaryPrompt } from "../src/prompts/summary.js";
 import { budgetImportedObservationSources, SESSION_SOURCE_MAX_BYTES } from "../src/functions/observation-source-budget.js";
 import { payloadByteLength, SAFE_PAYLOAD_BYTES } from "../src/state/frame-guard.js";
@@ -92,6 +93,14 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe("retained observation source", () => {
+  it("returns retained text without the missing screenshot", () => {
+    const imagePath = join(IMAGES_DIR, "evicted.png");
+    const observation = buildSyntheticCompression(raw({ toolOutput: "Screenshot captured", imageData: imagePath }));
+    expect(rawFromObservationSource(observation)).toMatchObject({ toolOutput: "Screenshot captured" });
+    expect(rawFromObservationSource(observation)?.imageData).toBeUndefined();
+    expect(observation.imageData).toBe(imagePath);
+  });
+
   it("preserves sanitized long prompts, tool results and responses through export/import and replay", async () => {
     const { observe, call } = rig();
     const tail = "deployment-port-19091";
