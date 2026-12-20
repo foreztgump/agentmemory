@@ -122,6 +122,31 @@ describe("image quota cleanup when every image is still referenced", () => {
     expect(existsSync(referencedNew)).toBe(true);
   });
 
+  it("keeps a recaptured image when an observation from before the eviction lets go of it", async () => {
+    const { saveReferencedImage, decrementImageRef } = await import("../src/functions/image-refs.js");
+    const pixels = Buffer.alloc(300 * KB, 7).toString("base64");
+    const first = await saveReferencedImage(kv as never, pixels);
+    await saveReferencedImage(kv as never, pixels);
+    const t = Date.now() / 1000 - 30 * DAY_S;
+    utimesSync(first.filePath, t, t);
+
+    await sdk.trigger({ function_id: "mem::image-quota-cleanup", payload: {} });
+    expect(existsSync(first.filePath)).toBe(false);
+
+    const recaptured = await saveReferencedImage(kv as never, pixels);
+    expect(recaptured.filePath).toBe(first.filePath);
+    expect(existsSync(recaptured.filePath)).toBe(true);
+
+    await decrementImageRef(kv as never, sdk as never, first.filePath);
+    await decrementImageRef(kv as never, sdk as never, first.filePath);
+
+    expect(existsSync(recaptured.filePath)).toBe(true);
+    expect(await kv.get("mem:image-refs", recaptured.filePath)).toBe(1);
+
+    await decrementImageRef(kv as never, sdk as never, recaptured.filePath);
+    expect(existsSync(recaptured.filePath)).toBe(false);
+  });
+
   it("leaves images inside the grace period alone", async () => {
     const fresh = join(IMAGES_DIR, "fresh.png");
     writeFileSync(fresh, Buffer.alloc(300 * KB, 1));
