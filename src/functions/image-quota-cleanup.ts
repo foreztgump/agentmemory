@@ -9,13 +9,23 @@ import { getImageRefCount, teardownImage } from "./image-refs.js";
 
 const GRACE_PERIOD_MS = 30_000;
 
+function warnOnPathReadFailure(filePath: string, err: NodeJS.ErrnoException): null {
+  if (err?.code !== "ENOENT") {
+    logger.warn("Image quota cleanup could not read path", {
+      filePath,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+  return null;
+}
+
 export function registerImageQuotaCleanup(sdk: IIIClient, kv: StateKV): void {
   sdk.registerFunction(
     "mem::image-quota-cleanup",
     async () => {
       return withKeyedLock("system:cleanupLock", async () => {
         const cutoff = Date.now() - GRACE_PERIOD_MS;
-        const files = await readdir(IMAGES_DIR).catch(() => null);
+        const files = await readdir(IMAGES_DIR).catch((err) => warnOnPathReadFailure(IMAGES_DIR, err));
         if (!files) return { success: true, evicted: 0, freedBytes: 0 };
 
         let totalSize = 0;
@@ -23,7 +33,7 @@ export function registerImageQuotaCleanup(sdk: IIIClient, kv: StateKV): void {
         for (const file of files) {
           if (file.startsWith(".")) continue;
           const filePath = join(IMAGES_DIR, file);
-          const info = await stat(filePath).catch(() => null);
+          const info = await stat(filePath).catch((err) => warnOnPathReadFailure(filePath, err));
           if (!info?.isFile()) continue;
           totalSize += info.size;
           if (info.mtimeMs <= cutoff) candidates.push({ filePath, mtimeMs: info.mtimeMs });
@@ -60,10 +70,10 @@ export function registerImageQuotaCleanup(sdk: IIIClient, kv: StateKV): void {
               return;
             }
 
-            const info = await stat(filePath).catch(() => null);
+            const info = await stat(filePath).catch((err) => warnOnPathReadFailure(filePath, err));
             if (!info?.isFile() || info.mtimeMs > cutoff) return;
 
-            const deletedBytes = await teardownImage(kv, sdk, filePath);
+            const deletedBytes = await teardownImage(kv, sdk, filePath, refCount);
             if (deletedBytes <= 0) return;
             freedBytes += deletedBytes;
             evicted++;

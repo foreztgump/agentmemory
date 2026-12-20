@@ -134,6 +134,8 @@ export type ObservationType =
   | "image"
   | "other";
 
+export type EvictedImageRefCount = number;
+
 export interface Memory {
   id: string;
   createdAt: string;

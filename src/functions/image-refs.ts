@@ -4,10 +4,15 @@ import { StateKV } from "../state/kv.js";
 import { deleteImage, imageRefLockKey, saveImageToDisk, touchImage } from "../utils/image-store.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { getSearchRuntime } from "../state/search-ports.js";
+import type { EvictedImageRefCount } from "../types.js";
 
 export async function getImageRefCount(kv: StateKV, filePath: string): Promise<number> {
   const count = await kv.get<number>(KV.imageRefs, filePath);
   return count ? Number(count) : 0;
+}
+
+async function getEvictedImageRefCount(kv: StateKV, filePath: string): Promise<EvictedImageRefCount> {
+  return (await kv.get<EvictedImageRefCount>(KV.imageEvictedRefs, filePath)) ?? 0;
 }
 
 async function retainImage(kv: StateKV, filePath: string): Promise<void> {
@@ -24,9 +29,13 @@ export function saveReferencedImage(kv: StateKV, base64Data: string): Promise<{ 
   return saveImageToDisk(base64Data, (filePath) => retainImage(kv, filePath));
 }
 
-export async function teardownImage(kv: StateKV, sdk: IIIClient, filePath: string): Promise<number> {
+export async function teardownImage(kv: StateKV, sdk: IIIClient, filePath: string, evictedRefCount = 0): Promise<number> {
   await kv.delete(KV.imageEmbeddings, filePath);
   getSearchRuntime().images?.remove(filePath);
+  if (evictedRefCount > 0) {
+    const staleCount = await getEvictedImageRefCount(kv, filePath);
+    await kv.set(KV.imageEvictedRefs, filePath, staleCount + evictedRefCount);
+  }
   await kv.delete(KV.imageRefs, filePath);
   await kv.delete(KV.retentionImageHolds, filePath);
   const { deletedBytes } = await deleteImage(filePath);
@@ -42,6 +51,16 @@ export async function teardownImage(kv: StateKV, sdk: IIIClient, filePath: strin
 
 export async function decrementImageRef(kv: StateKV, sdk: IIIClient, filePath: string): Promise<void> {
   return withKeyedLock(imageRefLockKey(filePath), async () => {
+    const staleCount = await getEvictedImageRefCount(kv, filePath);
+    if (staleCount > 0) {
+      if (staleCount === 1) {
+        await kv.delete(KV.imageEvictedRefs, filePath);
+      } else {
+        await kv.set(KV.imageEvictedRefs, filePath, staleCount - 1);
+      }
+      return;
+    }
+
     const current = await getImageRefCount(kv, filePath);
     if (current <= 1) {
       await teardownImage(kv, sdk, filePath);

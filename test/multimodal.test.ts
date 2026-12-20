@@ -338,6 +338,36 @@ describe("Image Refs", () => {
 });
 
 describe("Image quota cleanup", () => {
+  it("accumulates stale references across repeated evictions", async () => {
+    const { registerImageQuotaCleanup } = await import("../src/functions/image-quota-cleanup.js");
+    const { decrementImageRef, saveReferencedImage } = await import("../src/functions/image-refs.js");
+    const store = mockKV();
+    const sdk = createMockSdk({ looseTrigger: true });
+    const image = Buffer.alloc(128, 23).toString("base64");
+    const { filePath } = await saveReferencedImage(store as never, image);
+    const oldTime = Date.now() / 1000 - 120;
+    vi.stubEnv("AGENTMEMORY_IMAGE_STORE_MAX_BYTES", "64");
+    registerImageQuotaCleanup(sdk as never, store as never);
+
+    try {
+      await saveReferencedImage(store as never, image);
+      utimesSync(filePath, oldTime, oldTime);
+      expect(await sdk.trigger("mem::image-quota-cleanup")).toMatchObject({ evicted: 1 });
+
+      await saveReferencedImage(store as never, image);
+      utimesSync(filePath, oldTime, oldTime);
+      expect(await sdk.trigger("mem::image-quota-cleanup")).toMatchObject({ evicted: 1 });
+      expect(await store.get(KV.imageEvictedRefs, filePath)).toBe(3);
+
+      await decrementImageRef(store as never, sdk as never, filePath);
+      expect(await store.get(KV.imageEvictedRefs, filePath)).toBe(2);
+      expect(await store.get(KV.imageRefs, filePath)).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(filePath, { force: true });
+    }
+  });
+
   it("skips unreadable counts and removes the evicted file's parked embedding and disk usage", async () => {
     const { registerImageQuotaCleanup } = await import("../src/functions/image-quota-cleanup.js");
     const { registerDiskSizeManager } = await import("../src/functions/disk-size-manager.js");
