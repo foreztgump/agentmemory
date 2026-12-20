@@ -414,6 +414,7 @@ async function findObservation(
 ): Promise<{ observation: CompressedObservation; layer: SearchResultLayer } | null> {
   const memory = await kv.get<Memory>(KV.memories, obsId);
   if (memory) return { observation: memoryToObservation(memory), layer: "memory" };
+  if (obsId.startsWith("mem_")) return null;
 
   if (sessionIdHint) {
     const obs = await kv
