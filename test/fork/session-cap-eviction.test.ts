@@ -141,6 +141,21 @@ describe("session cap eviction on the fork's stats-backed kv", () => {
     expect(h.stored("ses_pin")).toHaveLength(100);
   });
 
+  it("stops rescanning pinned rows, so pinned low-value rows cannot block eviction for good", async () => {
+    const h = setup(20);
+    await h.seed("ses_pins", ranked(20, (i) => (i < 6 ? 1 : 5)));
+    for (let i = 0; i < 6; i++) {
+      const ref = { kind: "observation", sessionId: "ses_pins", id: `obs_seed_000${i}` } as const;
+      await h.kv.set(RETENTION_KV.pins, itemKey(ref), { ref, who: "test", reason: "keep", pinnedAt: new Date().toISOString() });
+    }
+
+    for (let i = 0; i < 6; i++) await h.capture("ses_pins", i);
+
+    const ids = h.stored("ses_pins").map((r) => r.id);
+    for (let i = 0; i < 6; i++) expect(ids).toContain(`obs_seed_000${i}`);
+    expect(ids).toHaveLength(23);
+  });
+
   it("leaves the session over the cap, not dead-lettered, when every row is pinned", async () => {
     const h = setup(3);
     await h.seed("ses_all", ranked(3, () => 5));

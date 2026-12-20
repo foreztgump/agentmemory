@@ -318,6 +318,8 @@ export function registerObserveFunction(
           }
         }
 
+        const observationCount = Math.max(1, existing.rows + 1 - evictedCount);
+
         if (dedupMap && dedupHash) {
           dedupMap.record(dedupHash);
         }
@@ -336,7 +338,7 @@ export function registerObserveFunction(
             {
               type: "set",
               path: "observationCount",
-              value: Math.max(1, existing.rows + 1 - evictedCount),
+              value: observationCount,
             },
           ];
           if (session.status !== "active" && finalizeIdleMs > 0) {
@@ -381,7 +383,7 @@ export function registerObserveFunction(
             startedAt,
             updatedAt: ts,
             status: "active",
-            observationCount: Math.max(1, existing.rows + 1 - evictedCount),
+            observationCount,
             ...(inheritedAgentId ? { agentId: inheritedAgentId } : {}),
             ...(trimmedPrompt && trimmedPrompt.length > 0
               ? { firstPrompt: trimmedPrompt }

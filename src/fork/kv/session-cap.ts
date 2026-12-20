@@ -71,6 +71,8 @@ export interface CapEviction {
  */
 export class SessionCapEvictor {
   private readonly queues = new Map<string, Candidate[]>();
+  /** Rows found pinned, kept out of later scans so pinned rows never crowd the queue. */
+  private readonly pinned = new Map<string, Set<string>>();
 
   constructor(
     private readonly sdk: IIIClient,
@@ -127,7 +129,11 @@ export class SessionCapEvictor {
       queue = evicted.length < needed ? await this.take(candidates, sessionId, needed - evicted.length) : [];
     }
     await candidates.return(undefined);
-    if (evicted.length > 0) await this.release(sessionId, evicted);
+    if (evicted.length > 0) {
+      await this.release(sessionId, evicted).catch((error) =>
+        logger.warn("Session cap eviction cleanup failed", { sessionId, error: messageOf(error) }),
+      );
+    }
     if (evicted.length < needed) {
       logger.warn("Session observation cap eviction freed fewer slots than needed", {
         sessionId,
@@ -147,8 +153,12 @@ export class SessionCapEvictor {
       logger.warn("Session cap eviction delete failed", { sessionId, obsId: victim.id, error: messageOf(error) });
       return false;
     }
-    getSearchIndex().remove(victim.id);
-    vectorIndexRemove(victim.id);
+    try {
+      getSearchIndex().remove(victim.id);
+      vectorIndexRemove(victim.id);
+    } catch (error) {
+      logger.warn("Session cap eviction search removal failed", { sessionId, obsId: victim.id, error: messageOf(error) });
+    }
     return true;
   }
 
@@ -175,7 +185,7 @@ export class SessionCapEvictor {
       cap: this.cap,
       evicted: evicted.length,
     });
-    logger.warn("Session observation cap reached, evicted lowest-value observations", {
+    logger.info("Session observation cap reached, evicted lowest-value observations", {
       sessionId,
       cap: this.cap,
       evicted: evicted.length,
@@ -210,8 +220,9 @@ export class SessionCapEvictor {
 
   private async scan(sessionId: string, tried: Set<string>, size: number): Promise<Candidate[]> {
     const rows = await scanRows<CompressedObservation, Candidate>(this.kv, KV.observations(sessionId), candidateOf);
+    const pinned = this.pinned.get(sessionId);
     return rows
-      .filter((row) => typeof row.id === "string" && !tried.has(row.id))
+      .filter((row) => typeof row.id === "string" && !tried.has(row.id) && !pinned?.has(row.id))
       .sort(byValue)
       .slice(0, size);
   }
@@ -222,8 +233,17 @@ export class SessionCapEvictor {
       this.kv.get<CompressedObservation>(KV.observations(sessionId), candidate.id),
       this.kv.get(RETENTION_KV.pins, pin),
     ]);
+    if (pinned) this.markPinned(sessionId, candidate.id);
     if (!row || pinned || importanceOf(row) > candidate.importance) return null;
     return row;
+  }
+
+  private markPinned(sessionId: string, id: string): void {
+    const ids = this.pinned.get(sessionId) ?? new Set<string>();
+    ids.add(id);
+    this.pinned.delete(sessionId);
+    this.pinned.set(sessionId, ids);
+    if (this.pinned.size > SESSIONS_REMEMBERED) this.pinned.delete(this.pinned.keys().next().value!);
   }
 
   private remember(sessionId: string, queue: Candidate[]): void {
