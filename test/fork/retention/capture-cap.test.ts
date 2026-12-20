@@ -72,13 +72,30 @@ describe("per-session cap of 5000 (R14, D9)", () => {
     expect(h.store.get(KV.sessions)?.get("ses_long")).toMatchObject({ observationCount: 1000 });
   }, 60_000);
 
-  it("refuses only the capture past 5000", async () => {
+  it("keeps a capture past 5000 and holds the session at 5000", async () => {
     const h = setup();
     await h.seed("ses_full", CAP - 1);
     expect(await h.capture("ses_full", 0)).toMatchObject({ observationId: expect.any(String) });
     expect(h.rows("ses_full")).toBe(CAP);
-    expect(await h.capture("ses_full", 1)).toEqual({ success: false, error: `Session observation limit reached (${CAP})` });
+    const past = await h.capture("ses_full", 1);
+    expect(past).toMatchObject({ observationId: expect.any(String) });
     expect(h.rows("ses_full")).toBe(CAP);
+    expect(h.store.get(KV.observations("ses_full"))?.has(past.observationId!)).toBe(true);
+    expect(await observationStatsOf(h.kv)!.totals("ses_full")).toMatchObject({ rows: CAP });
+    expect(h.store.get(KV.sessions)?.get("ses_full")).toMatchObject({ observationCount: CAP });
+  }, 60_000);
+
+  it("captures at 5000 with a single-row storage cost and one session read per window of captures", async () => {
+    const h = setup();
+    await h.seed("ses_at_cap", CAP);
+    await h.capture("ses_at_cap", 0);
+    h.stateOps.length = 0;
+    for (let i = 1; i <= 100; i++) expect(await h.capture("ses_at_cap", i)).toMatchObject({ observationId: expect.any(String) });
+
+    expect(h.rows("ses_at_cap")).toBe(CAP);
+    const sessionScans = h.stateOps.filter((op) => op === `state::list_keys ${KV.observations("ses_at_cap")}`).length;
+    expect(sessionScans).toBeLessThanOrEqual(1);
+    expect(h.stateOps.filter((op) => /^state::list /.test(op))).toEqual([]);
   }, 60_000);
 
   it("captures into a 5000-row session with the storage work of a 100-row one and no slower", async () => {

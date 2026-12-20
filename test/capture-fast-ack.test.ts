@@ -224,14 +224,13 @@ describe("capture route answers before processing", () => {
     expect(order((n) => n % 2 === 1)).toEqual([1, 3, 5, 7, 9, 11]);
   });
 
-  it("keeps a capture past the session cap as a replayable dead letter", async () => {
+  it("stores a capture past the session cap by evicting, with nothing dead-lettered", async () => {
     const store: Store = new Map();
     const h = await boot(store, { cap: 3 });
     for (let i = 0; i < 5; i++) expect((await h.accept(i)).status).toBe(202);
     await h.controller.idle();
     expect(h.rows()).toHaveLength(3);
-    expect(h.inbox()).toHaveLength(2);
-    expect(h.inbox().every((r) => r.status === "dead" && /Session observation limit reached/.test(r.lastError ?? ""))).toBe(true);
+    expect(h.inbox()).toHaveLength(0);
   });
 
   it("stores captures left by a restart before a capture accepted after it, in acceptance order", async () => {
