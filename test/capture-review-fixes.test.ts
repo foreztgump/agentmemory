@@ -201,12 +201,13 @@ describe("capture status", () => {
     expect(drops[0]!.message).toContain("too-large");
   });
 
-  it("names MAX_OBS_PER_SESSION when the session cap refused the observations", () => {
+  it("says a retry stores dead letters the old session cap refused, and names MAX_OBS_PER_SESSION", () => {
     const c = capture([], 3);
     c.inbox!.lastError = "Session observation limit reached (500)";
     const dead = evaluateStatus(statusInputs(c)).problems.find((p) => p.code === "capture-dead-letters")!;
     expect(dead.message).toBe("3 captured observations could not be stored and are parked as dead letters: Session observation limit reached (500)");
-    expect(dead.fix).toMatch(/^The session reached its MAX_OBS_PER_SESSION cap/);
+    expect(dead.fix).toMatch(/^These were refused by the old session cap\. A session at MAX_OBS_PER_SESSION now evicts/);
+    expect(dead.fix).toContain("a retry stores them");
     expect(dead.fix).toContain("0 = no cap");
     expect(dead.fix?.split(CURL_AUTH_HEADER).length).toBe(3);
   });

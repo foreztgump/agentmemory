@@ -151,18 +151,22 @@ describe("session observation stats", () => {
     await expectConsistent(h, ["ses_a", "ses_b", "ses_c"]);
   });
 
-  it("refuses at the cap from the counter, and repair recounts drifted stats", async () => {
+  it("evicts at the cap from the counter, and repair recounts drifted stats", async () => {
     const h = harness();
     registerObserveFunction(h.sdk as never, h.kv, undefined, 3);
     registerObservationStatsRepair(h.sdk as never, h.kv);
     for (let i = 0; i < 3; i++) expect((await capture(h, "ses_cap", i)).observationId).toBeTruthy();
-    expect(await capture(h, "ses_cap", 3)).toEqual({ success: false, error: "Session observation limit reached (3)" });
+    expect(await capture(h, "ses_cap", 3)).toMatchObject({ observationId: expect.any(String) });
+    expect(h.rows("ses_cap")).toBe(3);
+    await expectConsistent(h, ["ses_cap"]);
 
     h.store.get(KV.obsStats)!.set("ses_cap", { rows: 1, sourceBytes: 0, summaryBytes: 0, updatedAt: "x" });
     h.store.get(KV.sessions)!.set("ses_cap", { ...(h.store.get(KV.sessions)!.get("ses_cap") as object), observationCount: 40 });
     expect(await h.call("mem::obs-stats-repair", {})).toEqual({ success: true, sessions: 1, observations: 3 });
     await expectConsistent(h, ["ses_cap"]);
-    expect(await capture(h, "ses_cap", 4)).toMatchObject({ success: false });
+    expect(await capture(h, "ses_cap", 4)).toMatchObject({ observationId: expect.any(String) });
+    expect(h.rows("ses_cap")).toBe(3);
+    await expectConsistent(h, ["ses_cap"]);
   });
 
   it("recounts a session whose stats row went missing after the ready marker, and repair fixes a drifted session count", async () => {
@@ -172,7 +176,8 @@ describe("session observation stats", () => {
     await h.call("mem::obs-stats-repair", {});
     for (let i = 0; i < 3; i++) await capture(h, "ses_lost", i);
     h.store.get(KV.obsStats)!.delete("ses_lost");
-    expect(await capture(h, "ses_lost", 3)).toMatchObject({ success: false });
+    expect(await capture(h, "ses_lost", 3)).toMatchObject({ observationId: expect.any(String) });
+    expect(h.rows("ses_lost")).toBe(3);
     await expectConsistent(h, ["ses_lost"]);
     h.store.get(KV.sessions)!.set("ses_lost", { ...(h.store.get(KV.sessions)!.get("ses_lost") as object), observationCount: 9 });
     await h.call("mem::obs-stats-repair", { sessionId: "ses_lost" });
@@ -189,16 +194,18 @@ describe("session observation stats", () => {
     await expectConsistent(h, ["ses_race"]);
   });
 
-  it("does no whole-collection read of the session when capturing at and below the cap", async () => {
+  it("does no whole-collection read of the session below the cap, and one paged scan when the cap first evicts", async () => {
     const h = harness({ guard: true });
     registerObserveFunction(h.sdk as never, h.kv, undefined, 5);
     registerObservationStatsRepair(h.sdk as never, h.kv);
     await h.call("mem::obs-stats-repair", {});
     const seen = h.inventory.snapshot().reads.length;
-    for (let i = 0; i < 6; i++) await capture(h, "ses_guard", i);
+    const sessionReads = () => h.inventory.snapshot().reads.slice(seen).filter((r) => r.collection.startsWith("mem:obs"));
+    for (let i = 0; i < 5; i++) await capture(h, "ses_guard", i);
+    expect(sessionReads()).toEqual([]);
+    for (let i = 5; i < 7; i++) await capture(h, "ses_guard", i);
     expect(h.rows("ses_guard")).toBe(5);
-    const reads = h.inventory.snapshot().reads.slice(seen).filter((r) => r.collection.startsWith("mem:obs"));
-    expect(reads).toEqual([]);
+    expect(sessionReads().map((r) => r.op)).not.toContain("list");
   });
 });
 
