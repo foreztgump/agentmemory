@@ -149,6 +149,14 @@ Restore, pin and report keep working when retention is switched off, so the kill
 
 The staging proof on a full-size replica of buddy (what the routes cost, what a restore takes, what failed) is in [retention-staging.md](retention-staging.md). The sweep and restore routes answer 504 after 180 s on a full store while the work goes on, so poll `GET report` for the result.
 
+## Session observation cap
+
+A capture into a session that holds `MAX_OBS_PER_SESSION` observations is stored, and the session evicts its lowest-value rows (lowest importance, then oldest) to stay at the cap. Before TEE-2267 the capture was refused and parked as a dead letter ("Session observation limit reached"). Dead letters with that message retry normally now.
+
+- **Cost.** The row count comes from the maintained stats row, so a session below its cap costs what it always did. At the cap the session is scanned once per window of captures (a twentieth of the cap, at most 250), keeping three fields per row; every capture in between reads the row it evicts and its retention pin by key. The window is in memory, so a restart costs one scan per session at the cap. A row that turns low-value after a scan waits for the next scan.
+- **What an eviction removes.** The row, its capture-event marker, its keyword and vector entries (through the search port), its obs-session index entry and its image references. One audit entry per capture names the rows (`reason: session_observation_cap`). A pinned observation is never evicted.
+- **Limits.** One capture evicts at most 100 rows, so a session far over its cap (an import) shrinks over several captures. If no row can be evicted, the capture is still stored and the session stays over the cap until a later capture succeeds.
+
 ## Rebasing
 
 See [rebase-runbook.md](rebase-runbook.md).

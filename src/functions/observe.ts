@@ -24,6 +24,7 @@ import { markCompressionDispatchFailed, pendingCompression } from "./compression
 import { requestSummaryRefresh } from "./summary-state.js";
 import { scheduleSessionFinalize } from "./session-finalize.js";
 import { sessionObservationTotals } from "../fork/kv/observation-stats.js";
+import { SessionCapEvictor } from "../fork/kv/session-cap.js";
 
 export function extractImage(d: unknown): string | undefined {
   if (!d) return undefined;
@@ -64,12 +65,37 @@ export async function restoreIndexEntries(obs: CompressedObservation): Promise<v
   }
 }
 
+/** After a planned eviction fell short, the stored row's source is budgeted again against the rows that really remain. */
+async function rebudgetSource(
+  kv: StateKV,
+  sessionId: string,
+  unbudgeted: CompressedObservation,
+  stored: CompressedObservation,
+): Promise<void> {
+  try {
+    const retained = await sessionObservationTotals(kv, sessionId, stored);
+    const rebudgeted = budgetLiveObservationSource(unbudgeted, retained);
+    if (JSON.stringify(rebudgeted.source) === JSON.stringify(stored.source)) return;
+    if (rebudgeted.source) stored.source = rebudgeted.source;
+    else delete stored.source;
+    await kv.set(KV.observations(sessionId), stored.id, stored);
+  } catch (error) {
+    logger.warn("Session cap source re-budget write failed", {
+      sessionId,
+      obsId: stored.id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 export function registerObserveFunction(
   sdk: IIIClient,
   kv: StateKV,
   dedupMap?: DedupMap,
   maxObservationsPerSession?: number,
 ): void {
+  const cap = maxObservationsPerSession && maxObservationsPerSession > 0 ? maxObservationsPerSession : 0;
+  const evictor = cap > 0 ? new SessionCapEvictor(sdk, kv, cap) : null;
   sdk.registerFunction("mem::observe", 
     async (payload: HookPayload) => {
 
@@ -198,14 +224,7 @@ export function registerObserveFunction(
           return { deduplicated: true, sessionId: payload.sessionId };
         }
         const existing = await sessionObservationTotals(kv, payload.sessionId);
-        if (maxObservationsPerSession && maxObservationsPerSession > 0) {
-          if (existing.rows >= maxObservationsPerSession) {
-            return {
-              success: false,
-              error: `Session observation limit reached (${maxObservationsPerSession})`,
-            };
-          }
-        }
+        const eviction = evictor ? await evictor.plan(payload.sessionId, obsId, existing.rows) : null;
 
         // Existing session is the source of truth for agentId (even
         // undefined). Env AGENT_ID only fires when no session row
@@ -253,7 +272,8 @@ export function registerObserveFunction(
           await requestSummaryRefresh(kv, payload.sessionId, dueAt);
           if (finalizeIdleMs > 0) await scheduleSessionFinalize(kv, payload.sessionId, dueAt);
         }
-        const synthetic = budgetLiveObservationSource(buildSyntheticCompression(raw), existing);
+        const unbudgeted = buildSyntheticCompression(raw);
+        const synthetic = budgetLiveObservationSource(unbudgeted, eviction ? eviction.retained(existing) : existing);
         if (autoCompress) synthetic.compression = pendingCompression();
         try {
           await kv.set(KV.observations(payload.sessionId), obsId, synthetic);
@@ -288,6 +308,16 @@ export function registerObserveFunction(
           throw error;
         }
 
+        let evictedCount = 0;
+        if (eviction) {
+          const evicted = await eviction.commit();
+          evictedCount = evicted.length;
+          const evictedIds = new Set(evicted.map((row) => row.id));
+          if (eviction.planned.some((row) => !evictedIds.has(row.id))) {
+            await rebudgetSource(kv, payload.sessionId, unbudgeted, synthetic);
+          }
+        }
+
         if (dedupMap && dedupHash) {
           dedupMap.record(dedupHash);
         }
@@ -306,7 +336,7 @@ export function registerObserveFunction(
             {
               type: "set",
               path: "observationCount",
-              value: existing.rows + 1,
+              value: Math.max(1, existing.rows + 1 - evictedCount),
             },
           ];
           if (session.status !== "active" && finalizeIdleMs > 0) {
@@ -351,7 +381,7 @@ export function registerObserveFunction(
             startedAt,
             updatedAt: ts,
             status: "active",
-            observationCount: existing.rows + 1,
+            observationCount: Math.max(1, existing.rows + 1 - evictedCount),
             ...(inheritedAgentId ? { agentId: inheritedAgentId } : {}),
             ...(trimmedPrompt && trimmedPrompt.length > 0
               ? { firstPrompt: trimmedPrompt }

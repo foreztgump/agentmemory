@@ -194,16 +194,18 @@ describe("session observation stats", () => {
     await expectConsistent(h, ["ses_race"]);
   });
 
-  it("does no whole-collection read of the session when capturing at and below the cap", async () => {
+  it("does no whole-collection read of the session below the cap, and one paged scan when the cap first evicts", async () => {
     const h = harness({ guard: true });
     registerObserveFunction(h.sdk as never, h.kv, undefined, 5);
     registerObservationStatsRepair(h.sdk as never, h.kv);
     await h.call("mem::obs-stats-repair", {});
     const seen = h.inventory.snapshot().reads.length;
-    for (let i = 0; i < 6; i++) await capture(h, "ses_guard", i);
+    const sessionReads = () => h.inventory.snapshot().reads.slice(seen).filter((r) => r.collection.startsWith("mem:obs"));
+    for (let i = 0; i < 5; i++) await capture(h, "ses_guard", i);
+    expect(sessionReads()).toEqual([]);
+    for (let i = 5; i < 7; i++) await capture(h, "ses_guard", i);
     expect(h.rows("ses_guard")).toBe(5);
-    const reads = h.inventory.snapshot().reads.slice(seen).filter((r) => r.collection.startsWith("mem:obs"));
-    expect(reads).toEqual([]);
+    expect(sessionReads().map((r) => r.op)).not.toContain("list");
   });
 });
 
