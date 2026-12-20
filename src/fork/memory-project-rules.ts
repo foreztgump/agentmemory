@@ -58,12 +58,15 @@ export const RULE_ORDER: readonly ProjectRuleId[] = [
 
 const MIN_TRACKER_TICKETS = 20;
 
+const ASSOC = Object.fromEntries(ASSOC_RULES.map((rule) => [rule.id, rule])) as Record<AssocRule["id"], AssocRule>;
+const percent = (rule: AssocRule): string => `${Math.round(rule.minPurity * 100)}%`;
+
 export const RULE_DESCRIPTIONS: Record<ProjectRuleId, string> = {
   "project-concept": "A `project:<name>` concept whose name is the exact name of a project scoped memories use. All such concepts must agree.",
   "title-tag": "The first word of a leading `[tag ...]` in the title is the exact name of a project scoped memories use.",
-  "assoc-title-tag": "That first word is not a project name, but 3 or more scoped memories carry it, at least 98% on one project.",
-  "assoc-ticket": "A ticket id such as PRO-325 or TEE-120 in the title or concepts, on a tracker (a prefix with 20 or more distinct ids among scoped memories), seen on 2 or more scoped memories, at least 98% on one project.",
-  "assoc-concept": "Two or more concepts that each appear on 3 or more scoped memories, at least 98% on one project, all pointing at the same project.",
+  "assoc-title-tag": `That first word is not a project name, but ${ASSOC["assoc-title-tag"].minSupport} or more scoped memories carry it, at least ${percent(ASSOC["assoc-title-tag"])} on one project.`,
+  "assoc-ticket": `A ticket id such as PRO-325 or TEE-120 in the title or concepts, on a tracker (a prefix with ${MIN_TRACKER_TICKETS} or more distinct ids among scoped memories), seen on ${ASSOC["assoc-ticket"].minSupport} or more scoped memories, at least ${percent(ASSOC["assoc-ticket"])} on one project.`,
+  "assoc-concept": `${ASSOC["assoc-concept"].minKeys} or more concepts that each appear on ${ASSOC["assoc-concept"].minSupport} or more scoped memories, at least ${percent(ASSOC["assoc-concept"])} on one project, all pointing at the same project.`,
 };
 const PROJECT_CONCEPT = /^project:(.+)$/i;
 const TITLE_TAG = /^\[([^\]\s]+)[^\]]*\]/;
@@ -81,19 +84,21 @@ function uniq(values: Iterable<string>): string[] {
 }
 
 export function extractKeys(m: RuleMemory): MemoryKeys {
+  const concepts = m.concepts ?? [];
+  const title = m.title ?? "";
   const pc: string[] = [];
   const c: string[] = [];
-  for (const concept of m.concepts) {
+  for (const concept of concepts) {
     const trimmed = concept.trim();
     const explicit = PROJECT_CONCEPT.exec(trimmed);
     if (explicit) pc.push(explicit[1].trim().toLowerCase());
     else if (trimmed.length >= 3) c.push(trimmed.toLowerCase());
   }
 
-  const tagHit = TITLE_TAG.exec(m.title);
+  const tagHit = TITLE_TAG.exec(title);
   const tag = tagHit ? [tagHit[1].toLowerCase()] : [];
 
-  const tickets = [`${m.title}\n${m.concepts.join("\n")}`]
+  const tickets = [`${title}\n${concepts.join("\n")}`]
     .flatMap((text) => [...text.matchAll(TICKET)])
     .map((hit) => `${hit[1].toUpperCase()}-${Number(hit[2])}`);
 
@@ -221,8 +226,10 @@ function assocRule(index: ProjectEvidenceIndex, rule: AssocRule, values: string[
   return settle(hits);
 }
 
-/** Runs the rules in order. The first rule with a hit decides; a rule whose hits disagree stops the run as a conflict. */
-export function inferProject(index: ProjectEvidenceIndex, m: RuleMemory): ProjectVerdict {
+const NO_RULES: ReadonlySet<ProjectRuleId> = new Set();
+
+/** Runs the rules in order, skipping the disabled ones. The first rule with a hit decides; a rule whose hits disagree stops the run as a conflict. */
+export function inferProject(index: ProjectEvidenceIndex, m: RuleMemory, disabled: ReadonlySet<ProjectRuleId> = NO_RULES): ProjectVerdict {
   const keys = extractKeys(m);
   const steps: Array<[ProjectRuleId, () => RuleResult]> = [
     ["project-concept", () => nameRule(index, "concept project:", keys.pc)],
@@ -230,6 +237,7 @@ export function inferProject(index: ProjectEvidenceIndex, m: RuleMemory): Projec
     ...ASSOC_RULES.map((rule): [ProjectRuleId, () => RuleResult] => [rule.id, () => assocRule(index, rule, keys[rule.kind])]),
   ];
   for (const [rule, run] of steps) {
+    if (disabled.has(rule)) continue;
     const result = run();
     if (!result) continue;
     if (result.kind === "conflict") {
@@ -255,7 +263,7 @@ export function evidenceOf<T extends RuleMemory>(memories: readonly T[]): T[] {
 }
 
 /** Leave-one-out: each scoped memory is taken out of the index, inferred, and compared with its true project. */
-export function leaveOneOutHoldout(memories: readonly RuleMemory[]): { rules: RuleHoldout[]; scoped: number; conflicts: number; none: number } {
+export function leaveOneOutHoldout(memories: readonly RuleMemory[], disabled: ReadonlySet<ProjectRuleId> = NO_RULES): { rules: RuleHoldout[]; scoped: number; conflicts: number; none: number } {
   const scoped = evidenceOf(memories);
   const index = ProjectEvidenceIndex.from(scoped);
   const byRule = new Map<ProjectRuleId, RuleHoldout>(
@@ -265,7 +273,7 @@ export function leaveOneOutHoldout(memories: readonly RuleMemory[]): { rules: Ru
   let none = 0;
   for (const memory of scoped) {
     index.remove(memory);
-    const verdict = inferProject(index, memory);
+    const verdict = inferProject(index, memory, disabled);
     index.add(memory);
     if (verdict.kind === "conflict") conflicts++;
     else if (verdict.kind === "none") none++;
@@ -279,6 +287,36 @@ export function leaveOneOutHoldout(memories: readonly RuleMemory[]): { rules: Ru
   return { rules: [...byRule.values()], scoped: scoped.length, conflicts, none };
 }
 
+export const MIN_HOLDOUT_PRECISION = 0.98;
+
+export interface DroppedRule {
+  rule: ProjectRuleId;
+  predicted: number;
+  correct: number;
+  precision: number;
+}
+
+/**
+ * Drops, one at a time, the first rule whose leave-one-out precision is under the minimum, and re-measures,
+ * because a dropped rule hands its memories to the rules after it. What is left clears the minimum as configured.
+ */
+export function enforceHoldout(
+  memories: readonly RuleMemory[],
+  minPrecision: number = MIN_HOLDOUT_PRECISION,
+): { disabled: ReadonlySet<ProjectRuleId>; dropped: DroppedRule[] } {
+  const disabled = new Set<ProjectRuleId>();
+  const dropped: DroppedRule[] = [];
+  for (let round = 0; round < RULE_ORDER.length; round++) {
+    const failing = leaveOneOutHoldout(memories, disabled).rules.find(
+      (row) => row.predicted > 0 && row.correct / row.predicted < minPrecision,
+    );
+    if (!failing) break;
+    disabled.add(failing.rule);
+    dropped.push({ rule: failing.rule, predicted: failing.predicted, correct: failing.correct, precision: failing.correct / failing.predicted });
+  }
+  return { disabled, dropped };
+}
+
 export interface BackfillPlan {
   assignments: Array<{ id: string } & ProjectInference>;
   conflicts: Array<{ id: string; rule: ProjectRuleId; projects: string[] }>;
@@ -287,8 +325,9 @@ export interface BackfillPlan {
   index: ProjectEvidenceIndex;
 }
 
-/** Plans the backfill without writing: which unscoped memory gets which project, and which are left. */
-export function planBackfill(memories: readonly RuleMemory[]): BackfillPlan {
+/** Plans the backfill without writing, over latest versions only: which unscoped memory gets which project, and which are left. */
+export function planBackfill(all: readonly RuleMemory[], disabled: ReadonlySet<ProjectRuleId> = NO_RULES): BackfillPlan {
+  const memories = all.filter((m) => m.isLatest !== false);
   const index = ProjectEvidenceIndex.from(evidenceOf(memories));
   const plan: BackfillPlan = { assignments: [], conflicts: [], leftovers: [], alreadyScoped: 0, index };
   for (const memory of memories) {
@@ -296,7 +335,7 @@ export function planBackfill(memories: readonly RuleMemory[]): BackfillPlan {
       plan.alreadyScoped++;
       continue;
     }
-    const verdict = inferProject(index, memory);
+    const verdict = inferProject(index, memory, disabled);
     if (verdict.kind === "assigned") {
       plan.assignments.push({ id: memory.id, project: verdict.project, rule: verdict.rule, evidence: verdict.evidence });
     } else if (verdict.kind === "conflict") {

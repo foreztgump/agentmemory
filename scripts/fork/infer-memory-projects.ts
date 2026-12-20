@@ -15,6 +15,7 @@ import { parseArgs } from "node:util";
 import {
   RULE_DESCRIPTIONS,
   RULE_ORDER,
+  enforceHoldout,
   extractKeys,
   leaveOneOutHoldout,
   planBackfill,
@@ -47,8 +48,13 @@ if (!Number.isInteger(sampleSize) || sampleSize < 0 || !(minPrecision > 0 && min
   process.exit(2);
 }
 
-const raw = JSON.parse(readFileSync(args.memories, "utf8")) as ExportedMemory[] | { memories: ExportedMemory[] };
-const memories = Array.isArray(raw) ? raw : raw.memories;
+const raw = JSON.parse(readFileSync(args.memories, "utf8")) as ExportedMemory[] | { memories?: unknown };
+const rows: unknown = Array.isArray(raw) ? raw : raw?.memories;
+if (!Array.isArray(rows)) {
+  console.error("--memories must hold an array of memories or an object with a `memories` array");
+  process.exit(2);
+}
+const memories = rows as ExportedMemory[];
 const byId = new Map(memories.map((m) => [m.id, m]));
 
 function fnv(text: string): number {
@@ -77,7 +83,8 @@ function countBy<T>(items: readonly T[], key: (item: T) => string): Array<[strin
 }
 
 const holdout = leaveOneOutHoldout(memories);
-const plan = planBackfill(memories);
+const enforced = enforceHoldout(memories, minPrecision);
+const plan = planBackfill(memories, enforced.disabled);
 const unscoped = memories.filter((m) => !m.project);
 const lines: string[] = [];
 const emit = (...text: string[]) => lines.push(...text);
@@ -95,6 +102,8 @@ emit(
   ...RULE_ORDER.map((rule, i) => `${i + 1}. \`${rule}\`: ${RULE_DESCRIPTIONS[rule]}`),
   "",
   "## Holdout precision",
+  "",
+  `Rules dropped for holdout precision under ${(minPrecision * 100).toFixed(0)}% (the server drops them too, in a dry run and in a real one): ${enforced.dropped.length === 0 ? "none" : enforced.dropped.map((d) => `${d.rule} (${d.correct}/${d.predicted})`).join(", ")}.`,
   "",
   `Holdout: each of the ${holdout.scoped} scoped latest memories is removed from the evidence, run through the rules, and compared with its true project (case-insensitive). Rules under ${(minPrecision * 100).toFixed(0)}% are not kept. Near-duplicate memories in the holdout can make a rule look better than it will on unlike memories, so check the samples below too.`,
   "",

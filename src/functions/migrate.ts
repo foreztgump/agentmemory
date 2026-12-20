@@ -87,11 +87,14 @@ export async function inferMemoryProjects(
 
 export function registerMigrateFunction(sdk: IIIClient, kv: StateKV): void {
   sdk.registerFunction("mem::migrate",
-    async (data: { dbPath?: string; step?: string; dryRun?: boolean; source?: string }) => {
+    async (data: { dbPath?: string; step?: string; dryRun?: unknown; source?: unknown }) => {
       // In-place KV migration steps (no SQLite dependency).
       if (data.step === "infer-memory-projects") {
+        if (data.dryRun !== undefined && typeof data.dryRun !== "boolean") {
+          return { success: false, error: "dryRun must be a boolean" };
+        }
         const dryRun = data.dryRun ?? false;
-        const source = data.source ?? "sessions";
+        const source: unknown = data.source === undefined ? "sessions" : data.source;
         if (source !== "sessions" && source !== "content") {
           return { success: false, error: 'source must be "sessions" or "content"' };
         }

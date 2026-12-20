@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   ProjectEvidenceIndex,
+  enforceHoldout,
   evidenceOf,
+  extractKeys,
   inferProject,
   leaveOneOutHoldout,
   planBackfill,
@@ -167,5 +169,48 @@ describe("planBackfill", () => {
     expect(plan.assignments).toEqual([{ id: assigned.id, project: "propvision", rule: "project-concept", evidence: "concept project: propvision" }]);
     expect(plan.conflicts.map((c) => c.id)).toEqual([conflicting.id]);
     expect(plan.leftovers).toEqual([left.id]);
+  });
+});
+
+describe("planBackfill scope", () => {
+  it("neither assigns nor counts a superseded memory", () => {
+    const scoped = [memory({ project: "propvision" }), memory({ project: "propvision", isLatest: false })];
+    const stale = memory({ concepts: ["project:propvision"], isLatest: false });
+    const fresh = memory({ concepts: ["project:propvision"] });
+    const plan = planBackfill([...scoped, stale, fresh]);
+    expect(plan.alreadyScoped).toBe(1);
+    expect(plan.assignments.map((a) => a.id)).toEqual([fresh.id]);
+    expect(plan.leftovers).toEqual([]);
+  });
+
+  it("skips a disabled rule", () => {
+    const scoped = [memory({ project: "propvision" })];
+    const target = memory({ concepts: ["project:propvision"] });
+    expect(planBackfill([...scoped, target], new Set(["project-concept"])).leftovers).toEqual([target.id]);
+  });
+});
+
+describe("enforceHoldout", () => {
+  it("keeps every rule that clears the minimum", () => {
+    const scoped = scopedMany(4, "tender", { title: "[mission-42 a] x" });
+    expect(enforceHoldout(scoped).dropped).toEqual([]);
+  });
+
+  it("drops a failing rule and re-measures the rules after it", () => {
+    const scoped = [
+      ...scopedMany(3, "beacon"),
+      ...scopedMany(3, "propvision", { concepts: ["project:beacon"] }),
+    ];
+    const { disabled, dropped } = enforceHoldout(scoped);
+    expect(dropped).toMatchObject([{ rule: "project-concept", predicted: 3, correct: 0, precision: 0 }]);
+    expect([...disabled]).toEqual(["project-concept"]);
+  });
+});
+
+describe("raw records", () => {
+  it("reads a record with no concepts or title as having no keys", () => {
+    const raw = { id: "mem_raw" } as unknown as RuleMemory;
+    expect(extractKeys(raw)).toEqual({ pc: [], tag: [], tk: [], c: [] });
+    expect(planBackfill([raw, memory({ project: "a" })]).leftovers).toEqual(["mem_raw"]);
   });
 });

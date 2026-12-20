@@ -1854,7 +1854,7 @@ export function registerApiTriggers(
           ...(req.body.step !== undefined && { step: req.body.step }),
           ...(req.body.dbPath !== undefined && { dbPath: req.body.dbPath }),
           ...(req.body.dryRun !== undefined && { dryRun: req.body.dryRun }),
-          ...(typeof req.body.source === "string" && { source: req.body.source }),
+          ...(req.body.source !== undefined && { source: req.body.source }),
         },
       });
       return { status_code: 200, body: result };

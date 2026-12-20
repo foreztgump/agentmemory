@@ -4,7 +4,7 @@ vi.mock("../../src/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { backfillMemoryProjects } from "../../src/fork/memory-project-backfill.js";
+import { AUDIT_BATCH, backfillMemoryProjects } from "../../src/fork/memory-project-backfill.js";
 import { registerMigrateFunction } from "../../src/functions/migrate.js";
 import { KV } from "../../src/state/schema.js";
 import type { StateKV } from "../../src/state/kv.js";
@@ -128,6 +128,98 @@ describe("backfillMemoryProjects", () => {
   });
 });
 
+describe("backfillMemoryProjects durability and scope", () => {
+  const assignedIds = (store: Map<string, Map<string, unknown>>) =>
+    [...(store.get(KV.memories) ?? new Map()).values()].filter((m) => (m as Memory).project === "propvision" && (m as Memory).concepts.length > 0).map((m) => (m as Memory).id);
+  const auditedIds = (store: Map<string, Map<string, unknown>>) =>
+    auditEntries(store).flatMap((e) => (e.details as { assignments: Array<{ id: string }> }).assignments.map((a) => a.id));
+
+  it("audits each batch as it is written, so a failed write later still leaves the earlier rows on record", async () => {
+    const { kv, mock, store } = makeKV();
+    const total = AUDIT_BATCH + 20;
+    await seed(kv, [scoped, ...Array.from({ length: total }, (_, i) => makeMemory(`mem_t${String(i).padStart(4, "0")}`, { concepts: ["project:propvision"] }))]);
+    const failAt = AUDIT_BATCH + 5;
+    let writes = 0;
+    const realSet = mock.set.getMockImplementation()!;
+    mock.set.mockImplementation(async (scope: string, key: string, data: unknown) => {
+      if (scope === KV.memories && ++writes === failAt) throw new Error("disk full");
+      return realSet(scope, key, data);
+    });
+
+    await expect(backfillMemoryProjects(kv, false)).rejects.toThrow("disk full");
+
+    const written = assignedIds(store);
+    expect(written).toHaveLength(failAt - 1);
+    expect(auditedIds(store).sort()).toEqual(written.sort());
+  });
+
+  it("assigns only latest memories and keeps the dry run equal to the real run", async () => {
+    const { kv, store } = makeKV();
+    const stale = makeMemory("mem_stale", { concepts: ["project:propvision"], isLatest: false });
+    await seed(kv, [scoped, target, stale]);
+
+    const dry = await backfillMemoryProjects(kv, true);
+    const real = await backfillMemoryProjects(kv, false);
+
+    expect(dry.assignments?.map((a) => a.id)).toEqual(["mem_target"]);
+    expect(dry.updated).toBe(real.updated);
+    expect(dry.skipped).toBe(1);
+    expect((store.get(KV.memories)!.get("mem_stale") as Memory).project).toBeUndefined();
+  });
+
+  it("counts a memory that gained a project between plan and write as raced", async () => {
+    const { kv, mock, store } = makeKV();
+    await seed(kv, [scoped, target]);
+    mock.get.mockImplementation(async <T>(scope: string, key: string): Promise<T | null> => {
+      const row = store.get(scope)?.get(key) as Memory | undefined;
+      return (row && key === "mem_target" ? { ...row, project: "beacon" } : row ?? null) as T | null;
+    });
+
+    const result = await backfillMemoryProjects(kv, false);
+
+    expect(result).toMatchObject({ updated: 0, raced: 1 });
+  });
+
+  it("drops a rule whose holdout precision is under 98% and reports it, for dry and real runs", async () => {
+    const { kv, store } = makeKV();
+    const beacon = Array.from({ length: 3 }, (_, i) => makeMemory(`mem_b${i}`, { project: "beacon" }));
+    const misleading = Array.from({ length: 3 }, (_, i) => makeMemory(`mem_m${i}`, { project: "propvision", concepts: ["project:beacon"] }));
+    const unscoped = makeMemory("mem_u", { concepts: ["project:beacon"] });
+    await seed(kv, [...beacon, ...misleading, unscoped]);
+
+    const dry = await backfillMemoryProjects(kv, true);
+    const real = await backfillMemoryProjects(kv, false);
+
+    for (const result of [dry, real]) {
+      expect(result.rulesDropped).toMatchObject([{ rule: "project-concept", predicted: 3, correct: 0 }]);
+      expect(result.updated).toBe(0);
+    }
+    expect((store.get(KV.memories)!.get("mem_u") as Memory).project).toBeUndefined();
+  });
+
+  it("keeps a rule whose holdout is clean", async () => {
+    const { kv } = makeKV();
+    await seed(kv, [scoped, target]);
+
+    const result = await backfillMemoryProjects(kv, true);
+
+    expect(result.rulesDropped).toEqual([]);
+  });
+
+  it("holds the holdout on a few thousand scoped memories to a few seconds", async () => {
+    const { kv } = makeKV();
+    const rows = Array.from({ length: 4000 }, (_, i) =>
+      makeMemory(`mem_p${i}`, { project: `proj${i % 12}`, title: `[tag${i % 40} note] item ${i}`, concepts: [`concept-${i % 90}`, `kw-${i % 55}`, `PRO-${i % 300}`] }),
+    );
+    await seed(kv, rows);
+
+    const started = performance.now();
+    await backfillMemoryProjects(kv, true);
+
+    expect(performance.now() - started).toBeLessThan(8000);
+  });
+});
+
 describe("mem::migrate infer-memory-projects", () => {
   function handler(kv: StateKV) {
     let fn: ((data: Record<string, unknown>) => Promise<Record<string, unknown>>) | undefined;
@@ -152,6 +244,28 @@ describe("mem::migrate infer-memory-projects", () => {
     const result = await handler(kv)({ step: "infer-memory-projects", dryRun: true });
 
     expect(result).toMatchObject({ success: true, source: "sessions", updated: 0, ambiguous: 1, skipped: 1 });
+  });
+
+  it.each([null, 3, {}, ""])("refuses a source of %j instead of reading it as sessions", async (source) => {
+    const { kv, mock } = makeKV();
+    mock.set.mockClear();
+
+    const result = await handler(kv)({ step: "infer-memory-projects", source });
+
+    expect(result).toMatchObject({ success: false });
+    expect(mock.set).not.toHaveBeenCalled();
+  });
+
+  it.each(["false", 0, null, "yes"])("refuses a dryRun of %j that is not a boolean", async (dryRun) => {
+    const { kv, mock } = makeKV();
+    await seed(kv, [scoped, target]);
+    mock.set.mockClear();
+
+    for (const source of ["content", "sessions", undefined]) {
+      const result = await handler(kv)({ step: "infer-memory-projects", source, dryRun });
+      expect(result).toEqual({ success: false, error: "dryRun must be a boolean" });
+    }
+    expect(mock.set).not.toHaveBeenCalled();
   });
 
   it("refuses an unknown source", async () => {
