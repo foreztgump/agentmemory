@@ -419,9 +419,18 @@ export function registerRetentionFunctions(
 
       const orphanScoreIds: string[] = [];
       for (const id of missingIds) {
-        if (await kv.get(KV.memories, id) || await kv.get(KV.semantic, id)) continue;
-        await kv.delete(KV.retentionScores, id);
-        orphanScoreIds.push(id);
+        try {
+          if (await kv.get(KV.memories, id) || await kv.get(KV.semantic, id)) continue;
+          await kv.delete(KV.retentionScores, id);
+          orphanScoreIds.push(id);
+        } catch (err) {
+          logger.warn("Retention delete failed", {
+            resource: "retention_score",
+            id,
+            reason: "retention_eviction",
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
       if (orphanScoreIds.length > 0) {
         await recordAudit(kv, "delete", "mem::retention-evict", orphanScoreIds, {

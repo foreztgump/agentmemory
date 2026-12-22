@@ -4,6 +4,7 @@ interface CircuitBreakerOptions {
   failureThreshold?: number;
   failureWindowMs?: number;
   recoveryTimeoutMs?: number;
+  probeLeaseMs?: number;
 }
 
 function positiveFinite(val: number | undefined, fallback: number): number {
@@ -21,6 +22,7 @@ export class CircuitBreaker {
   private readonly failureThreshold: number;
   private readonly failureWindowMs: number;
   private readonly recoveryTimeoutMs: number;
+  private readonly probeLeaseMs: number;
 
   constructor(opts?: CircuitBreakerOptions) {
     this.failureThreshold = Math.max(
@@ -29,6 +31,7 @@ export class CircuitBreaker {
     );
     this.failureWindowMs = positiveFinite(opts?.failureWindowMs, 60_000);
     this.recoveryTimeoutMs = positiveFinite(opts?.recoveryTimeoutMs, 30_000);
+    this.probeLeaseMs = positiveFinite(opts?.probeLeaseMs, 600_000);
   }
 
   get isAllowed(): boolean {
@@ -45,7 +48,7 @@ export class CircuitBreaker {
       this.state = "half-open";
     } else if (
       this.probeStartedAt !== null &&
-      now - this.probeStartedAt < this.recoveryTimeoutMs
+      now - this.probeStartedAt < this.probeLeaseMs
     ) {
       return null;
     }
