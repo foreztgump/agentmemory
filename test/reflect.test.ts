@@ -849,10 +849,13 @@ describe("mem::reflect under a time budget and with skipUnchanged", () => {
     const summarize = vi.fn(async () => ABSTAIN);
     registerReflectFunctions(sparseSdk as never, sparseKv as never, { name: "test", compress: vi.fn(), summarize } as never);
     for (let t = 0; t < 60; t++) {
-      for (const n of t < 55 ? [1] : [1, 2, 3]) {
+      for (const n of t < 55 ? [1, 2] : [1, 2, 3]) {
         await sparseKv.set(KV.semantic, `sem_${t}_${n}`, makeSemantic(`topic${t}x subject${t}x note${t}n${n}`, `sem_${t}_${n}`));
       }
     }
+    expect(await sparseSdk.trigger("mem::reflect", { maxClusters: 3, skipUnchanged: true })).toMatchObject({
+      clustersSkipped: 50, clustersProcessed: 0, clustersDeferred: 10,
+    });
     for (let run = 0; run < 3; run++) await sparseSdk.trigger("mem::reflect", { maxClusters: 3, skipUnchanged: true });
     expect(summarize).toHaveBeenCalledTimes(5);
   });
