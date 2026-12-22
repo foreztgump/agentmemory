@@ -2,7 +2,7 @@ import { createGraphIndexReader } from "../state/graph-retrieval-index.js";
 import { lookupObservationSession } from "../state/obs-index.js";
 import type { IIIClient } from "iii-sdk";
 import type { StateKV } from "../state/kv.js";
-import { collectAll } from "../state/kv.js";
+import { collectAll, mapPooled } from "../state/kv.js";
 import { KV, fingerprintId } from "../state/schema.js";
 import type {
   Insight,
@@ -31,7 +31,9 @@ export const REFLECT_MAX_CONCEPT_BYTES = 128;
 export const REFLECT_MAX_RESPONSE_BYTES = 64 * 1024;
 // With skipUnchanged, reflect looks past maxClusters for clusters that changed,
 // and maxClusters bounds the LLM calls instead.
-export const REFLECT_MAX_CANDIDATE_CLUSTERS = 50;
+export const REFLECT_MAX_CANDIDATE_CLUSTERS = 500;
+// Each cluster looked at scans every fact, lesson and crystal for evidence.
+const REFLECT_MAX_SCANNED_CLUSTERS = 50;
 // An unchanged cluster is reflected again before the weekly insight decay
 // starts, so the insights it supports are still reinforced.
 export const REFLECT_RECHECK_MS = 6 * 24 * 60 * 60 * 1000;
@@ -588,14 +590,14 @@ export function registerReflectFunctions(
         const conceptNames = [...new Set(candidates)]
           .filter((name) => payloadByteLength(name) <= REFLECT_MAX_CONCEPT_BYTES)
           .slice(0, REFLECT_MAX_CONCEPTS);
-        return { conceptNames, key: clusterKey(data?.project, conceptNames), failedAt: "" };
+        return { conceptNames, key: clusterKey(data?.project, conceptNames), reflectedAt: "" };
       });
       if (skipUnchanged) {
-        await Promise.all(clusters.map(async (cluster) => {
+        await mapPooled(clusters, async (cluster) => {
           const last = await kv.get<ReflectedCluster>(KV.reflectClusters, cluster.key).catch(() => null);
-          cluster.failedAt = last?.failedAt ?? "";
-        }));
-        clusters.sort((a, b) => a.failedAt.localeCompare(b.failedAt));
+          cluster.reflectedAt = last?.reflectedAt ?? "";
+        });
+        clusters.sort((a, b) => a.reflectedAt.localeCompare(b.reflectedAt));
       }
 
       let newInsights = 0;
@@ -613,8 +615,11 @@ export function registerReflectFunctions(
       const acceptedIds = new Set<string>();
 
       for (const [index, { conceptNames, key }] of clusters.entries()) {
-        if (totalInsights >= maxTotal) break;
-        if (clustersProcessed >= maxClusters) {
+        if (totalInsights >= maxTotal) {
+          if (skipUnchanged) clustersDeferred = clusters.length - index;
+          break;
+        }
+        if (clustersProcessed >= maxClusters || index >= REFLECT_MAX_SCANNED_CLUSTERS) {
           clustersDeferred = clusters.length - index;
           break;
         }
@@ -645,6 +650,14 @@ export function registerReflectFunctions(
           clusterFacts.length + clusterLessons.length + clusterCrystals.length;
         if (totalItems < 3) {
           clustersSkipped++;
+          // Without a record these clusters would stay at the front for good.
+          if (skipUnchanged) {
+            const record: ReflectedCluster = {
+              id: key, project: data?.project || null, concepts: conceptNames,
+              evidence: "", reflectedAt: new Date(Date.now()).toISOString(),
+            };
+            await kv.set(KV.reflectClusters, key, record).catch(() => {});
+          }
           continue;
         }
 

@@ -16,6 +16,10 @@ import { observationsToExamine } from "../fork/auto-forget-scan.js";
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const CONTRADICTION_THRESHOLD = 0.9;
 
+function sameProjectScope(a: Memory, b: Memory): boolean {
+  return (a.project || undefined) === (b.project || undefined) && sharesMemoryScope(a, b);
+}
+
 interface AutoForgetResult {
   ttlExpired: string[];
   contradictions: Array<{
@@ -99,8 +103,7 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
       const conceptIndex = new Map<string, string[]>();
       for (const mem of latestMemories) {
         const concepts = mem.concepts || [];
-        for (const c of concepts) {
-          const key = c.toLowerCase();
+        for (const key of new Set(concepts.map((c) => c.toLowerCase()))) {
           if (!conceptIndex.has(key)) conceptIndex.set(key, []);
           conceptIndex.get(key)!.push(mem.id);
         }
@@ -118,7 +121,7 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
             compared.add(key);
             const memA = memById.get(memIds[i])!;
             const memB = memById.get(memIds[j])!;
-            if (!sharesMemoryScope(memA, memB)) continue;
+            if (!sameProjectScope(memA, memB)) continue;
 
             const setA = tokenCache.get(memIds[i])!;
             const setB = tokenCache.get(memIds[j])!;
@@ -154,7 +157,7 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
                   if (
                     !current || current.isLatest === false || current.content !== older.content ||
                     !replacement || replacement.isLatest === false || replacement.content !== newer.content ||
-                    !sharesMemoryScope(current, replacement)
+                    !sameProjectScope(current, replacement)
                   ) return false;
                   await kv.set(KV.memories, older.id, {
                     ...current,

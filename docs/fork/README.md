@@ -30,10 +30,10 @@ The fork stays on upstream v0.9.33 and takes single fixes when they help our sta
 
 | Taken | Upstream | Effect here |
 |---|---|---|
-| Reflect covers more than one topic | #1833, #1881, #1832 | Without a concept graph, a run stopped after its first topic. A scheduled run now makes at most 3 LLM calls (upstream: 10) and skips topics whose evidence has not changed. The fork also retries failing topics after all others and caps the time budget at 24 hours. Upstream retries them first, so three failing topics block the rest. |
+| Reflect covers more than one topic | #1833, #1881, #1832 | Without a concept graph, a run stopped after its first topic. A scheduled run now makes at most 3 LLM calls (upstream: 10) and skips topics whose evidence has not changed. The fork takes topics it has never tried first, then the oldest attempt, failed or not. It looks through 50 of up to 500 topics per run, so successive runs reach every one of them. Upstream retries failing topics first, so three failing topics block the rest. The fork also caps the time budget at 24 hours. |
 | Duplicate check searches memories only | #1872 | Observations no longer crowd a near-duplicate out of the top 50. |
 | One probe after an LLM outage | #1749 | Waiting calls no longer all retry at once. The fork lets the probe run for up to 10 minutes (`probeLeaseMs`). Upstream replaces it after 30 seconds, so a provider with slower calls never recovers under steady traffic. |
-| Cleanup holds the memory lock and stays in one project | #1744, #1746, #1824 | A cleanup cannot undo a concurrent edit or retire a similar memory from another project. |
+| Cleanup holds the memory lock and stays in one project | #1744, #1746, #1824 | A cleanup cannot undo a concurrent edit or retire a similar memory from another project. The fork compares two memories only when both name the same project or neither names one. Upstream lets a memory without a project match any project. |
 
 Not taken, and why:
 
@@ -42,7 +42,7 @@ Not taken, and why:
 - **Scope filters before ranking (`87a3fbe2`).** Upstream filters in its in-memory index, which disk search does not use.
 - **Candidates for later, not measured here:** semantic fact deduplication (#1793) and the procedure extraction cache (#2028).
 
-When you rebase past one of these versions, drop the matching fork commit and keep the cap of 3 (`REFLECT_MAX_CLUSTERS_PER_RUN`). Keep the probe lease and the failing-topic order too, unless upstream has fixed both. `test/resilient-slow-probe.test.ts` and `test/reflect.test.ts` fail without them.
+When you rebase past one of these versions, drop the matching fork commit and keep the cap of 3 (`REFLECT_MAX_CLUSTERS_PER_RUN`). Keep the probe lease, the topic order and the cleanup project rule too, unless upstream has fixed them. `test/resilient-slow-probe.test.ts`, `test/reflect.test.ts` and `test/auto-forget-scope.test.ts` fail without them.
 
 ## Required settings
 
