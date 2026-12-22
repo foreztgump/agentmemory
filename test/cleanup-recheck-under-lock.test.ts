@@ -79,13 +79,13 @@ describe("cleanup re-checks a memory under the lock", () => {
     }
   });
 
-  it("does not retire a memory through an unscoped one retired by another project", async () => {
+  it("does not let an unscoped memory link two projects", async () => {
     const t = setup();
     await t.put("mem_alpha", { project: "alpha", createdAt: "2026-01-01T00:00:00Z" });
     await t.put("mem_unscoped", { createdAt: "2026-02-01T00:00:00Z" });
     await t.put("mem_beta", { project: "beta", createdAt: "2026-03-01T00:00:00Z" });
     await t.run("mem::auto-forget");
-    expect((await t.read("mem_unscoped"))?.isLatest).toBe(false);
+    expect((await t.read("mem_unscoped"))?.isLatest).toBe(true);
     expect((await t.read("mem_alpha"))?.isLatest).toBe(true);
   });
 });
