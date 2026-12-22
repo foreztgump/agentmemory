@@ -35,7 +35,7 @@ describe("releaseImageRef", () => {
   it("decrements the count when the write succeeds", async () => {
     const writes: Array<[string, string, unknown]> = [];
     const kv = {
-      get: async () => 3,
+      get: async (scope: string) => (scope === KV.imageRefs ? 3 : null),
       set: async (scope: string, key: string, value: unknown) => {
         writes.push([scope, key, value]);
         return value;
