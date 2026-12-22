@@ -763,7 +763,8 @@ describe("mem::reflect under a time budget and with skipUnchanged", () => {
     for (let i = 0; i < 4; i++) {
       runs.push(await sdk.trigger("mem::reflect", { maxClusters: 1, skipUnchanged: true }));
     }
-    expect(runs.map((r) => (r as { clustersUnchanged: number }).clustersUnchanged)).toEqual([0, 1, 2, 3]);
+    expect(runs.map((r) => (r as { clustersProcessed: number }).clustersProcessed)).toEqual([1, 1, 1, 0]);
+    expect(runs[3]).toMatchObject({ clustersUnchanged: 3, clustersDeferred: 0 });
     expect(runs[0]).toMatchObject({ success: true, clustersProcessed: 1, clustersDeferred: 2 });
     expect(provider.summarize).toHaveBeenCalledTimes(3);
   });
@@ -839,6 +840,21 @@ describe("mem::reflect under a time budget and with skipUnchanged", () => {
       expect(called.length - before).toBe(3);
     }
     expect(new Set(called).size).toBe(TOPICS);
+  });
+
+  it("gets past more topics with too little evidence than one run looks through", async () => {
+    const sparseSdk = mockSdk();
+    const sparseKv = mockKV();
+    await initializeGraphIndex(sparseKv as never, { status: "ready" });
+    const summarize = vi.fn(async () => ABSTAIN);
+    registerReflectFunctions(sparseSdk as never, sparseKv as never, { name: "test", compress: vi.fn(), summarize } as never);
+    for (let t = 0; t < 60; t++) {
+      for (const n of t < 55 ? [1] : [1, 2, 3]) {
+        await sparseKv.set(KV.semantic, `sem_${t}_${n}`, makeSemantic(`topic${t}x subject${t}x note${t}n${n}`, `sem_${t}_${n}`));
+      }
+    }
+    for (let run = 0; run < 3; run++) await sparseSdk.trigger("mem::reflect", { maxClusters: 3, skipUnchanged: true });
+    expect(summarize).toHaveBeenCalledTimes(5);
   });
 
   it("takes turns between clusters that all keep failing", async () => {
