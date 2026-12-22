@@ -800,6 +800,39 @@ describe("mem::reflect under a time budget and with skipUnchanged", () => {
     expect(await sdk.trigger("mem::reflect", { skipUnchanged: true })).toMatchObject({ clustersProcessed: 1, clustersUnchanged: 2 });
   });
 
+  it.each([
+    ["the provider rejects them", () => Promise.reject(new Error('API error (400): {"code":"content_filter"}'))],
+    ["their answers cannot be read", async () => '<insights><insight confidence="0.8" title="No sources">Unreadable.</insight></insights>'],
+  ])("reaches the other clusters when the first ones keep failing because %s", async (_name, fail) => {
+    const called: string[] = [];
+    provider.summarize.mockImplementation(async (_system: string, prompt: string) => {
+      const topic = ["alpha", "gamma", "omega"].find((t) => prompt.includes(`${t} `))!;
+      called.push(topic);
+      return called[0] === topic ? fail() : ABSTAIN;
+    });
+    for (let i = 0; i < 3; i++) await sdk.trigger("mem::reflect", { maxClusters: 1, skipUnchanged: true });
+    expect(new Set(called).size).toBe(3);
+
+    await sdk.trigger("mem::reflect", { maxClusters: 1, skipUnchanged: true });
+    expect(called[3]).toBe(called[0]);
+  });
+
+  it("takes turns between clusters that all keep failing", async () => {
+    const called: string[] = [];
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    provider.summarize.mockImplementation(async (_system: string, prompt: string) => {
+      called.push(["alpha", "gamma", "omega"].find((t) => prompt.includes(`${t} `))!);
+      throw new Error("429 Too Many Requests");
+    });
+    for (let i = 0; i < 6; i++) {
+      await sdk.trigger("mem::reflect", { maxClusters: 1, skipUnchanged: true });
+      now += 7_200_000;
+    }
+    expect(new Set(called.slice(0, 3)).size).toBe(3);
+    expect(called.slice(3)).toEqual(called.slice(0, 3));
+  });
+
   it("reflects every cluster each run without skipUnchanged, as manual calls do", async () => {
     await sdk.trigger("mem::reflect", {});
     await sdk.trigger("mem::reflect", {});

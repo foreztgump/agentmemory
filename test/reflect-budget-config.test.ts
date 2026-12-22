@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { getReflectBudgetMs, __resetEnvFileCache } from "../src/config.js";
+import { getReflectBudgetMs, MAX_TIMER_DELAY_MS, __resetEnvFileCache } from "../src/config.js";
+import { REFLECT_CALL_GRACE_MS } from "../src/functions/reflect.js";
 
 describe("AGENTMEMORY_REFLECT_BUDGET_MS", () => {
   afterEach(() => {
@@ -26,6 +27,13 @@ describe("AGENTMEMORY_REFLECT_BUDGET_MS", () => {
   it("falls back to ten minutes for a missing, zero, negative, unreadable or unsafe value", () => {
     for (const value of ["", "0", "-5", "soon", "99999999999999999999"]) {
       expect(budgetFor(value)).toBe(600_000);
+    }
+  });
+
+  it("keeps a huge budget inside what a timer can hold, with room for the grace and headroom", () => {
+    for (const value of ["2147483647", "9007199254740991"]) {
+      expect(budgetFor(value)).toBeGreaterThanOrEqual(900_000);
+      expect(budgetFor(value) + REFLECT_CALL_GRACE_MS + 60_000).toBeLessThanOrEqual(MAX_TIMER_DELAY_MS);
     }
   });
 });

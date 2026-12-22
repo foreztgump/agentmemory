@@ -210,8 +210,8 @@ describe("CircuitBreaker", () => {
     expect(cb.isAllowed).toBe(false);
   });
 
-  it("releases a probe that never reports a result after the recovery timeout", () => {
-    const cb = new CircuitBreaker();
+  it("releases a probe that never reports a result once its lease runs out", () => {
+    const cb = new CircuitBreaker({ probeLeaseMs: 30_000 });
     cb.recordFailure();
     cb.recordFailure();
     cb.recordFailure();
@@ -236,7 +236,7 @@ describe("CircuitBreaker", () => {
   });
 
   function openAndExpireFirstProbe() {
-    const cb = new CircuitBreaker();
+    const cb = new CircuitBreaker({ probeLeaseMs: 30_000 });
     cb.recordFailure();
     cb.recordFailure();
     cb.recordFailure();

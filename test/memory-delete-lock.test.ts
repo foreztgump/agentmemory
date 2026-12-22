@@ -385,4 +385,27 @@ describe("retention eviction holds the remember lock", () => {
       details: expect.objectContaining({ resource: "retention_score", removed: 1 }),
     }));
   });
+
+  it("still removes and audits the other orphan scores when one delete fails", async () => {
+    const kv = mockKV();
+    const sdk = mockSdk();
+    registerRetentionFunctions(sdk as never, kv as never);
+    for (const id of ["mem_gone_a", "mem_gone_b", "mem_gone_c"]) {
+      await kv.set(KV.retentionScores, id, score(id, 0.01));
+    }
+    const remove = kv.delete;
+    kv.delete = async (scope, key) => {
+      if (scope === KV.retentionScores && key === "mem_gone_b") throw new Error("state store busy");
+      return remove(scope, key);
+    };
+
+    await expect(sdk.trigger("mem::retention-evict", { threshold: 0.5 })).resolves.toMatchObject({ success: true });
+
+    const audits = [...kv.store.entries()]
+      .filter(([scope]) => scope.startsWith("mem:audit"))
+      .flatMap(([, rows]) => [...rows.values()]) as Array<{ targetIds: string[]; details?: Record<string, unknown> }>;
+    expect(audits).toHaveLength(1);
+    expect([...audits[0].targetIds].sort()).toEqual(["mem_gone_a", "mem_gone_c"]);
+    expect(audits[0].details).toMatchObject({ resource: "retention_score", removed: 2 });
+  });
 });
