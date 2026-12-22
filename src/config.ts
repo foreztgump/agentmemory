@@ -618,11 +618,12 @@ export function getConsolidationIntervalMs(): number {
 
 export const REFLECT_BUDGET_DEFAULT_MS = 600_000;
 export const REFLECT_BUDGET_MIN_MS = 60_000;
+export const REFLECT_BUDGET_MAX_MS = 24 * 60 * 60 * 1000;
 
 export function getReflectBudgetMs(): number {
   const parsed = safeParseInt(getMergedEnv()["AGENTMEMORY_REFLECT_BUDGET_MS"], REFLECT_BUDGET_DEFAULT_MS);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) return REFLECT_BUDGET_DEFAULT_MS;
-  return Math.max(parsed, REFLECT_BUDGET_MIN_MS);
+  return Math.min(Math.max(parsed, REFLECT_BUDGET_MIN_MS), REFLECT_BUDGET_MAX_MS);
 }
 
 export const AUTO_FORGET_INTERVAL_DEFAULT_MS = 3600000;

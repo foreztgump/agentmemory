@@ -1007,6 +1007,7 @@ export interface ReflectedCluster {
   concepts: string[];
   evidence: string;
   reflectedAt: string;
+  failedAt?: string;
 }
 
 export interface DiagnosticCheck {

@@ -584,6 +584,20 @@ export function registerReflectFunctions(
         );
       }
 
+      const clusters = conceptClusters.map((candidates) => {
+        const conceptNames = [...new Set(candidates)]
+          .filter((name) => payloadByteLength(name) <= REFLECT_MAX_CONCEPT_BYTES)
+          .slice(0, REFLECT_MAX_CONCEPTS);
+        return { conceptNames, key: clusterKey(data?.project, conceptNames), failedAt: "" };
+      });
+      if (skipUnchanged) {
+        await Promise.all(clusters.map(async (cluster) => {
+          const last = await kv.get<ReflectedCluster>(KV.reflectClusters, cluster.key).catch(() => null);
+          cluster.failedAt = last?.failedAt ?? "";
+        }));
+        clusters.sort((a, b) => a.failedAt.localeCompare(b.failedAt));
+      }
+
       let newInsights = 0;
       let reinforced = 0;
       let clustersSkipped = 0;
@@ -598,15 +612,12 @@ export function registerReflectFunctions(
       let failedClusters = 0;
       const acceptedIds = new Set<string>();
 
-      for (const [index, candidates] of conceptClusters.entries()) {
+      for (const [index, { conceptNames, key }] of clusters.entries()) {
         if (totalInsights >= maxTotal) break;
         if (clustersProcessed >= maxClusters) {
-          clustersDeferred = conceptClusters.length - index;
+          clustersDeferred = clusters.length - index;
           break;
         }
-        const conceptNames = [...new Set(candidates)]
-          .filter((name) => payloadByteLength(name) <= REFLECT_MAX_CONCEPT_BYTES)
-          .slice(0, REFLECT_MAX_CONCEPTS);
 
         const conceptSet = new Set(conceptNames.map((c) => c.toLowerCase()));
 
@@ -653,7 +664,6 @@ export function registerReflectFunctions(
           crystalIds: clusterCrystals.map((c) => c.id),
         };
 
-        const key = clusterKey(data?.project, conceptNames);
         const evidence = clusterEvidence(cluster);
         // Checked and claimed with no await in between, so two runs cannot
         // both find the cluster free. Only a run under a budget claims: its
@@ -667,7 +677,7 @@ export function registerReflectFunctions(
         if (claimed) claimCluster(key);
         if (skipUnchanged) {
           const last = await kv.get<ReflectedCluster>(KV.reflectClusters, key).catch(() => null);
-          if (last?.evidence === evidence && Date.now() - Date.parse(last.reflectedAt) < REFLECT_RECHECK_MS) {
+          if (last?.evidence === evidence && !last.failedAt && Date.now() - Date.parse(last.reflectedAt) < REFLECT_RECHECK_MS) {
             if (claimed) releaseCluster(key);
             clustersUnchanged++;
             continue;
@@ -676,7 +686,7 @@ export function registerReflectFunctions(
         if (deadline !== undefined && deadline - Date.now() < slowestCallMs + REFLECT_CALL_MARGIN_MS) {
           if (claimed) releaseCluster(key);
           outOfTime = true;
-          clustersDeferred = conceptClusters.length - index;
+          clustersDeferred = clusters.length - index;
           break;
         }
 
@@ -775,20 +785,20 @@ export function registerReflectFunctions(
           }
           if (err instanceof OutOfTime) {
             outOfTime = true;
-            clustersDeferred = conceptClusters.length - index;
+            clustersDeferred = clusters.length - index;
             break;
           }
           if (!settled) clustersProcessed++;
           failedClusters++;
           continue;
         } finally {
-          // Only a cluster the model answered cleanly is remembered, so a
-          // failed, malformed or abandoned one is tried again on the next run.
-          if (skipUnchanged && settled && !malformed && failedClusters === failedBefore) {
+          if (skipUnchanged) {
+            const now = new Date(Date.now()).toISOString();
             const record: ReflectedCluster = {
               id: key, project: data?.project || null, concepts: conceptNames,
-              evidence, reflectedAt: new Date(Date.now()).toISOString(),
+              evidence, reflectedAt: now,
             };
+            if (!settled || malformed || failedClusters !== failedBefore) record.failedAt = now;
             await kv.set(KV.reflectClusters, key, record).catch(() => {});
           }
           // Released only once the record is written, so a run that finds the
