@@ -2,9 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { KV } from "../src/state/schema.js";
 import type { StateKV } from "../src/state/kv.js";
 import {
-  getViewerCounts, invalidateViewerCounts, noteGraphStats,
+  getViewerCounts, invalidateViewerCounts, noteGraphStats, noteMemoryChange, noteRowChange, noteSessionChange,
   readViewerGraphMetadata, resetViewerCounts, setViewerCountsEmitter,
 } from "../src/state/viewer-counts.js";
+import type { Lesson, Memory, Session } from "../src/types.js";
 import { createGraphIndexState } from "./helpers/graph-index-state.js";
 
 const control = (nodes: number) => ({ schema: 2, buildId: "test", status: "ready", revision: 0, nodes, edges: 0, historyEdges: 0, incompleteRecords: 0, nodesByType: {}, edgesByType: {}, otherTypes: 0, updatedAt: "now" });
@@ -83,5 +84,52 @@ describe("viewer count invalidation", () => {
     await pending;
     expect((await getViewerCounts(kv)).graphNodes).toBe(0);
     expect(reads).toBe(3);
+  });
+
+  it("finishes and keeps one count while sessions keep changing under it", async () => {
+    const session = (id: string, observationCount: number, status = "active") => ({ id, observationCount, status }) as Session;
+    const memory = (id: string, isLatest = true) => ({ id, isLatest }) as Memory;
+    const lesson = (id: string, deleted = false) => ({ id, deleted }) as Lesson;
+    const rows: Record<string, unknown[]> = {
+      [KV.sessions]: [session("seen-old", 1), session("seen-new", 7), session("ended", 2), session("deleted", 50), session("still", 3)],
+      [KV.memories]: [memory("retired"), memory("still")],
+      [KV.lessons]: [lesson("dropped"), lesson("still")],
+      [KV.semantic]: [{ id: "seen" }],
+    };
+    const entered = deferred();
+    const release = deferred();
+    const lists: string[] = [];
+    const kv = {
+      list: async (scope: string) => {
+        lists.push(scope);
+        if (scope === KV.sessions) { entered.resolve(); await release.promise; }
+        return rows[scope] ?? [];
+      },
+      get: async (scope: string) => scope === KV.graphRetrievalControl ? control(2) : null,
+    } as unknown as StateKV;
+
+    const pending = getViewerCounts(kv);
+    await entered.promise;
+    noteSessionChange(session("seen-old", 1), session("seen-old", 2));
+    noteSessionChange(session("seen-old", 2), session("seen-old", 4));
+    noteSessionChange(session("seen-new", 6), session("seen-new", 7));
+    noteSessionChange(session("ended", 2), session("ended", 2, "completed"));
+    noteSessionChange(session("deleted", 50), null);
+    noteSessionChange(null, session("created", 1));
+    noteMemoryChange(memory("retired"), memory("retired", false));
+    noteRowChange("lessons", lesson("dropped"), lesson("dropped", true));
+    noteRowChange("semantic", null, { id: "seen" });
+    noteRowChange("semantic", null, { id: "missed" });
+    noteGraphStats(stats(9));
+    release.resolve();
+
+    const expected = {
+      sessions: 5, activeSessions: 4, observations: 4 + 7 + 2 + 1 + 3,
+      memories: 2, latestMemories: 1, lessons: 1, semantic: 2, graphNodes: 9,
+    };
+    expect(await pending).toMatchObject(expected);
+    noteSessionChange(session("still", 3), session("still", 4));
+    expect(await getViewerCounts(kv)).toMatchObject({ sessions: 5, observations: expected.observations + 1, semantic: 2 });
+    expect(lists.filter((scope) => scope === KV.sessions)).toHaveLength(1);
   });
 });
