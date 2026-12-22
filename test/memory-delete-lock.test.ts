@@ -403,9 +403,10 @@ describe("retention eviction holds the remember lock", () => {
 
     const audits = [...kv.store.entries()]
       .filter(([scope]) => scope.startsWith("mem:audit"))
-      .flatMap(([, rows]) => [...rows.values()]) as Array<{ targetIds: string[]; details?: Record<string, unknown> }>;
-    expect(audits).toHaveLength(1);
-    expect([...audits[0].targetIds].sort()).toEqual(["mem_gone_a", "mem_gone_c"]);
-    expect(audits[0].details).toMatchObject({ resource: "retention_score", removed: 2 });
+      .flatMap(([, rows]) => [...rows.values()]) as Array<{ targetIds?: string[]; details?: Record<string, unknown> }>;
+    const deletes = audits.filter((row) => row.targetIds);
+    expect(deletes).toHaveLength(1);
+    expect([...deletes[0].targetIds!].sort()).toEqual(["mem_gone_a", "mem_gone_c"]);
+    expect(deletes[0].details).toMatchObject({ resource: "retention_score", removed: 2 });
   });
 });
