@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
 vi.mock("../src/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -729,5 +729,253 @@ describe("bounded reflection graph context", () => {
     expect(await f.sdk.trigger("mem::reflect", {})).toMatchObject({
       graph: { status: "ready", truncated: true, nodes: 2, edges: 1 },
     });
+  });
+});
+
+describe("mem::reflect under a time budget and with skipUnchanged", () => {
+  const ABSTAIN = "<insights></insights>";
+  let sdk: ReturnType<typeof mockSdk>;
+  let kv: ReturnType<typeof mockKV>;
+  let provider: { name: string; compress: ReturnType<typeof vi.fn>; summarize: ReturnType<typeof vi.fn> };
+
+  beforeEach(async () => {
+    sdk = mockSdk();
+    kv = mockKV();
+    await initializeGraphIndex(kv as never, { status: "ready" });
+    provider = { name: "test", compress: vi.fn(), summarize: vi.fn().mockResolvedValue(ABSTAIN) };
+    registerReflectFunctions(sdk as never, kv as never, provider as never);
+    for (const [a, b] of [["alpha", "beta"], ["gamma", "delta"], ["omega", "sigma"]]) {
+      await kv.set(KV.graphNodes, `node_${a}`, makeConceptNode(a));
+      await kv.set(KV.graphNodes, `node_${b}`, makeConceptNode(b));
+      await kv.set(KV.graphEdges, `edge_${a}_${b}`, makeEdge(a, b));
+      for (const n of [1, 2, 3]) {
+        await kv.set(KV.semantic, `sem_${a}${n}`, makeSemantic(`${a} ${b} evidence ${n}`, `sem_${a}${n}`));
+      }
+    }
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("moves on to clusters it has not reflected when maxClusters bounds the calls", async () => {
+    const runs = [];
+    for (let i = 0; i < 4; i++) {
+      runs.push(await sdk.trigger("mem::reflect", { maxClusters: 1, skipUnchanged: true }));
+    }
+    expect(runs.map((r) => (r as { clustersProcessed: number }).clustersProcessed)).toEqual([1, 1, 1, 0]);
+    expect(runs[3]).toMatchObject({ clustersUnchanged: 3, clustersDeferred: 0 });
+    expect(runs[0]).toMatchObject({ success: true, clustersProcessed: 1, clustersDeferred: 2 });
+    expect(provider.summarize).toHaveBeenCalledTimes(3);
+  });
+
+  it("reflects a cluster again when its evidence changes or six days have passed", async () => {
+    await sdk.trigger("mem::reflect", { skipUnchanged: true });
+    expect(provider.summarize).toHaveBeenCalledTimes(3);
+
+    await kv.set(KV.semantic, "sem_alpha1", makeSemantic("alpha beta evidence 1, corrected", "sem_alpha1"));
+    expect(await sdk.trigger("mem::reflect", { skipUnchanged: true })).toMatchObject({ clustersProcessed: 1, clustersUnchanged: 2 });
+
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + 6 * 24 * 60 * 60 * 1000);
+    expect(await sdk.trigger("mem::reflect", { skipUnchanged: true })).toMatchObject({ clustersProcessed: 3, clustersUnchanged: 0 });
+  });
+
+  it("tries a cluster whose call failed again on the next run", async () => {
+    provider.summarize.mockRejectedValueOnce(new Error("429 Too Many Requests"));
+    expect(await sdk.trigger("mem::reflect", { skipUnchanged: true })).toMatchObject({ success: false, failedClusters: 1, clustersProcessed: 3 });
+    expect(await sdk.trigger("mem::reflect", { skipUnchanged: true })).toMatchObject({ success: true, clustersProcessed: 1, clustersUnchanged: 2 });
+  });
+
+  it("reflects a cluster again when an item's confidence moves a step, and not for a small drift", async () => {
+    await sdk.trigger("mem::reflect", { skipUnchanged: true });
+    await kv.set(KV.semantic, "sem_alpha1", { ...makeSemantic("alpha beta evidence 1", "sem_alpha1"), confidence: 0.82 });
+    expect(await sdk.trigger("mem::reflect", { skipUnchanged: true })).toMatchObject({ clustersProcessed: 0, clustersUnchanged: 3 });
+    await kv.set(KV.semantic, "sem_alpha1", { ...makeSemantic("alpha beta evidence 1", "sem_alpha1"), confidence: 0.95 });
+    expect(await sdk.trigger("mem::reflect", { skipUnchanged: true })).toMatchObject({ clustersProcessed: 1, clustersUnchanged: 2 });
+  });
+
+  it("tries a cluster again when the answer held an insight that could not be read", async () => {
+    provider.summarize.mockResolvedValueOnce('<insights><insight confidence="0.8" title="No sources">Alpha needs beta.</insight></insights>');
+    expect(await sdk.trigger("mem::reflect", { skipUnchanged: true })).toMatchObject({ rejectedInsights: 1, clustersProcessed: 3 });
+    expect(await sdk.trigger("mem::reflect", { skipUnchanged: true })).toMatchObject({ clustersProcessed: 1, clustersUnchanged: 2 });
+  });
+
+  it.each([
+    ["the provider rejects them", () => Promise.reject(new Error('API error (400): {"code":"content_filter"}'))],
+    ["their answers cannot be read", async () => '<insights><insight confidence="0.8" title="No sources">Unreadable.</insight></insights>'],
+  ])("reaches the other clusters when the first ones keep failing because %s", async (_name, fail) => {
+    const called: string[] = [];
+    provider.summarize.mockImplementation(async (_system: string, prompt: string) => {
+      const topic = ["alpha", "gamma", "omega"].find((t) => prompt.includes(`${t} `))!;
+      called.push(topic);
+      return called[0] === topic ? fail() : ABSTAIN;
+    });
+    for (let i = 0; i < 3; i++) await sdk.trigger("mem::reflect", { maxClusters: 1, skipUnchanged: true });
+    expect(new Set(called).size).toBe(3);
+
+    await sdk.trigger("mem::reflect", { maxClusters: 1, skipUnchanged: true });
+    expect(called[3]).toBe(called[0]);
+  });
+
+  it("reaches every topic when there are more than one run looks through", async () => {
+    const TOPICS = 60;
+    const topicSdk = mockSdk();
+    const topicKv = mockKV();
+    await initializeGraphIndex(topicKv as never, { status: "ready" });
+    const called: string[] = [];
+    const summarize = vi.fn(async (_system: string, prompt: string) => {
+      called.push(prompt.match(/topic\d+x/)![0]);
+      return ABSTAIN;
+    });
+    registerReflectFunctions(topicSdk as never, topicKv as never, { name: "test", compress: vi.fn(), summarize } as never);
+    for (let t = 0; t < TOPICS; t++) {
+      for (const n of [1, 2, 3]) {
+        await topicKv.set(KV.semantic, `sem_${t}_${n}`, makeSemantic(`topic${t}x subject${t}x note${n}`, `sem_${t}_${n}`));
+      }
+    }
+    for (let run = 0; run < TOPICS / 3; run++) {
+      const before = called.length;
+      await topicSdk.trigger("mem::reflect", { maxClusters: 3, skipUnchanged: true });
+      expect(called.length - before).toBe(3);
+    }
+    expect(new Set(called).size).toBe(TOPICS);
+  });
+
+  it("gets past more topics with too little evidence than one run looks through", async () => {
+    const sparseSdk = mockSdk();
+    const sparseKv = mockKV();
+    await initializeGraphIndex(sparseKv as never, { status: "ready" });
+    const summarize = vi.fn(async () => ABSTAIN);
+    registerReflectFunctions(sparseSdk as never, sparseKv as never, { name: "test", compress: vi.fn(), summarize } as never);
+    for (let t = 0; t < 60; t++) {
+      for (const n of t < 55 ? [1, 2] : [1, 2, 3]) {
+        await sparseKv.set(KV.semantic, `sem_${t}_${n}`, makeSemantic(`topic${t}x subject${t}x note${t}n${n}`, `sem_${t}_${n}`));
+      }
+    }
+    expect(await sparseSdk.trigger("mem::reflect", { maxClusters: 3, skipUnchanged: true })).toMatchObject({
+      clustersSkipped: 50, clustersProcessed: 0, clustersDeferred: 10,
+    });
+    for (let run = 0; run < 3; run++) await sparseSdk.trigger("mem::reflect", { maxClusters: 3, skipUnchanged: true });
+    expect(summarize).toHaveBeenCalledTimes(5);
+  });
+
+  it("takes turns between clusters that all keep failing", async () => {
+    const called: string[] = [];
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    provider.summarize.mockImplementation(async (_system: string, prompt: string) => {
+      called.push(["alpha", "gamma", "omega"].find((t) => prompt.includes(`${t} `))!);
+      throw new Error("429 Too Many Requests");
+    });
+    for (let i = 0; i < 6; i++) {
+      await sdk.trigger("mem::reflect", { maxClusters: 1, skipUnchanged: true });
+      now += 7_200_000;
+    }
+    expect(new Set(called.slice(0, 3)).size).toBe(3);
+    expect(called.slice(3)).toEqual(called.slice(0, 3));
+  });
+
+  it("reflects every cluster each run without skipUnchanged, as manual calls do", async () => {
+    await sdk.trigger("mem::reflect", {});
+    await sdk.trigger("mem::reflect", {});
+    expect(provider.summarize).toHaveBeenCalledTimes(6);
+  });
+
+  it("leaves a cluster another run is reflecting to that run when runs overlap", async () => {
+    let answerFirst: (value: string) => void = () => {};
+    provider.summarize.mockImplementationOnce(() => new Promise<string>((resolve) => { answerFirst = resolve; }));
+
+    const first = sdk.trigger("mem::reflect", { budgetMs: 600_000, skipUnchanged: true });
+    await vi.waitFor(() => expect(provider.summarize).toHaveBeenCalledTimes(1));
+
+    const second = await sdk.trigger("mem::reflect", { budgetMs: 600_000, skipUnchanged: true });
+    expect(second).toMatchObject({ success: true, clustersBusy: 1, clustersProcessed: 2, clustersUnchanged: 0 });
+
+    answerFirst(ABSTAIN);
+    expect(await first).toMatchObject({ success: true, clustersBusy: 0, clustersProcessed: 1, clustersUnchanged: 2 });
+    expect(provider.summarize).toHaveBeenCalledTimes(3);
+
+    expect(await sdk.trigger("mem::reflect", { skipUnchanged: true })).toMatchObject({ clustersProcessed: 0, clustersUnchanged: 3 });
+  });
+
+  it("never lets a manual call that does not answer hold a cluster from scheduled runs", async () => {
+    let answerManual: (value: string) => void = () => {};
+    provider.summarize.mockImplementationOnce(() => new Promise<string>((resolve) => { answerManual = resolve; }));
+
+    const manual = sdk.trigger("mem::reflect", {});
+    await vi.waitFor(() => expect(provider.summarize).toHaveBeenCalledTimes(1));
+
+    const scheduled = await sdk.trigger("mem::reflect", { budgetMs: 600_000, skipUnchanged: true });
+    expect(scheduled).toMatchObject({ success: true, clustersBusy: 0, clustersProcessed: 3 });
+
+    answerManual(ABSTAIN);
+    await manual;
+  });
+
+  it("stops starting calls when the next one would not fit the budget, and the next run finishes", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    provider.summarize.mockImplementation(async () => {
+      now += 200_000;
+      return ABSTAIN;
+    });
+
+    const first = await sdk.trigger("mem::reflect", { budgetMs: 600_000, skipUnchanged: true });
+    expect(first).toMatchObject({ success: true, outOfTime: true, clustersProcessed: 2, clustersDeferred: 1 });
+
+    const second = await sdk.trigger("mem::reflect", { budgetMs: 600_000, skipUnchanged: true });
+    expect(second).toMatchObject({ success: true, outOfTime: false, clustersProcessed: 1, clustersUnchanged: 2 });
+    expect(provider.summarize).toHaveBeenCalledTimes(3);
+  });
+
+  it("lets a call started within the budget finish after it", async () => {
+    const start = 1_000_000;
+    let now = start;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    provider.summarize.mockImplementationOnce(() => {
+      now = start + 80_000;
+      return new Promise<string>((resolve) => setTimeout(() => resolve(ABSTAIN), 20));
+    });
+
+    const result = await sdk.trigger("mem::reflect", { budgetMs: 60_000, skipUnchanged: true });
+    expect(result).toMatchObject({ success: true, outOfTime: true, clustersProcessed: 1, clustersDeferred: 2 });
+  });
+
+  it("counts a failed call's time when deciding whether the next one fits", async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    provider.summarize.mockImplementationOnce(async () => {
+      now += 400_000;
+      throw new Error("upstream timeout");
+    });
+
+    const result = await sdk.trigger("mem::reflect", { budgetMs: 600_000, skipUnchanged: true });
+    expect(result).toMatchObject({ failedClusters: 1, outOfTime: true, clustersProcessed: 1, clustersDeferred: 2 });
+    expect(provider.summarize).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops waiting for a call that outlives the budget and its grace, and tries that cluster again", async () => {
+    const start = 1_000_000;
+    let now = start;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    provider.summarize.mockImplementationOnce(() => {
+      now = start + 60_000 + 180_000 - 5;
+      return new Promise<string>(() => {});
+    });
+
+    const first = await sdk.trigger("mem::reflect", { budgetMs: 60_000, skipUnchanged: true });
+    expect(first).toMatchObject({ success: true, outOfTime: true, clustersProcessed: 0, clustersDeferred: 3 });
+
+    now = start + 120_000;
+    const second = await sdk.trigger("mem::reflect", { skipUnchanged: true });
+    expect(second).toMatchObject({ clustersProcessed: 3, clustersUnchanged: 0 });
+  });
+
+  it("rejects a budget that is not a positive whole number of milliseconds", async () => {
+    for (const budgetMs of [0, -1, 1.5, "600000"]) {
+      expect(await sdk.trigger("mem::reflect", { budgetMs })).toMatchObject({ success: false, invalid: true });
+    }
+    expect(provider.summarize).not.toHaveBeenCalled();
   });
 });

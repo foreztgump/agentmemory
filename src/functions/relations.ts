@@ -61,11 +61,8 @@ export function registerRelationsFunction(sdk: IIIClient, kv: StateKV): void {
       type: MemoryRelation["type"];
       confidence?: number;
     }) => {
-      const [firstId, secondId] = [data.sourceId, data.targetId].sort();
-      const lockKey =
-        firstId === secondId ? `mem:${firstId}` : `mem:${firstId}:${secondId}`;
-
-      return withKeyedLock(lockKey, async () => {
+      // Rewrites whole memory records, so it excludes every other memory writer, not just another relate.
+      return withKeyedLock("mem:remember", async () => {
         const source = await kv.get<Memory>(KV.memories, data.sourceId);
         const target = await kv.get<Memory>(KV.memories, data.targetId);
         if (!source || !target) {

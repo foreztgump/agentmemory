@@ -17,8 +17,15 @@ import {
 } from "../prompts/consolidation.js";
 import { recordAudit } from "./audit.js";
 import { CONSOLIDATION_LAST_RUN_KEY, PROCEDURAL_MIN_SESSIONS_PER_PATTERN, patternFrequency } from "./consolidation-status.js";
-import { getConsolidationDecayDays, isConsolidationEnabled } from "../config.js";
+import { getConsolidationDecayDays, getReflectBudgetMs, isConsolidationEnabled } from "../config.js";
 import { logger } from "../logger.js";
+import { REFLECT_CALL_GRACE_MS } from "./reflect.js";
+
+// Bounds the LLM cost of a scheduled run. Upstream passes 10.
+const REFLECT_MAX_CLUSTERS_PER_RUN = 3;
+// Covers reflect's reads and writes around its LLM calls.
+const REFLECT_TRIGGER_HEADROOM_MS = 60_000;
+
 function applyDecay(
   items: Array<{
     strength: number;
@@ -171,10 +178,20 @@ export function registerConsolidationPipelineFunction(
 
       if (tier === "all" || tier === "reflect") {
         try {
-          const reflectResult = await sdk.trigger({ function_id: "mem::reflect", payload: {
-            maxClusters: 10,
-            project: data?.project,
-          } });
+          // The wait covers the budget and the grace a call started within it
+          // may use, so the pipeline never gives up on a reflect that is still
+          // running.
+          const budgetMs = getReflectBudgetMs();
+          const reflectResult = await sdk.trigger({
+            function_id: "mem::reflect",
+            payload: {
+              maxClusters: REFLECT_MAX_CLUSTERS_PER_RUN,
+              project: data?.project,
+              budgetMs,
+              skipUnchanged: true,
+            },
+            timeoutMs: budgetMs + REFLECT_CALL_GRACE_MS + REFLECT_TRIGGER_HEADROOM_MS,
+          });
           results.reflect = reflectResult;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);

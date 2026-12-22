@@ -6,7 +6,7 @@ import { StateKV, collectAll } from "../state/kv.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { removeSessionFromProjectIndex } from "../state/session-index.js";
 import { unindexObservationSession } from "../state/obs-index.js";
-import { memoryToObservation, observationEmbedText, supersededAt } from "../state/memory-utils.js";
+import { memoryToObservation, observationEmbedText, sharesMemoryScope, supersededAt } from "../state/memory-utils.js";
 import { deleteAccessLog } from "./access-tracker.js";
 import { deleteFacetsForTargets } from "./facets.js";
 import { afterForget } from "../fork/retention/erase.js";
@@ -94,12 +94,12 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         let candidateMemories: Memory[];
         try {
           if (isMemoryIndexReady() && idx.size > 0) {
-            // 50 hits, not 20: the shared index also holds observations,
-            // which occupy slots but never resolve to memories below. A
-            // >0.7-Jaccard duplicate shares most tokens with the query so
-            // it ranks near the top regardless. Only mem_-prefixed ids can
-            // resolve in KV.memories, so skip the guaranteed-miss lookups.
-            const hits = (await idx.search(data.content, 50, "all", { strict: true }))
+            // 50 hits, not 20: room for a near-duplicate to rank below other
+            // memories that share its terms. Memory layer only: observations
+            // never resolve below and would take slots in the top 50. A
+            // >0.7-Jaccard duplicate shares most tokens with the query so it
+            // ranks near the top regardless. The mem_ filter guards the KV lookup.
+            const hits = (await idx.search(data.content, 50, "memory", { strict: true }))
               .filter((h) => h.obsId.startsWith("mem_"));
             const loaded = await Promise.all(
               hits.map((h) =>
@@ -128,14 +128,7 @@ export function registerRememberFunction(sdk: IIIClient, kv: StateKV): void {
         const lowerContent = data.content.toLowerCase();
         for (const existing of candidateMemories) {
           if (existing.isLatest === false) continue;
-          if ((existing.agentId || undefined) !== callAgentId) continue;
-          // Never supersede a memory that belongs to a different project.
-          // Both sides must have an explicit project for the guard to engage;
-          // an unscoped memory (legacy, no project field) is treated as a
-          // wildcard so pre-existing data is not stranded.
-          if (project && existing.project && existing.project !== project) {
-            continue;
-          }
+          if (!sharesMemoryScope(existing, { project, agentId: callAgentId })) continue;
           const similarity = jaccardSimilarity(
             lowerContent,
             existing.content.toLowerCase(),

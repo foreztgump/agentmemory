@@ -5,6 +5,7 @@ import { deleteImage, imageRefLockKey, saveImageToDisk, touchImage } from "../ut
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { getSearchRuntime } from "../state/search-ports.js";
 import type { EvictedImageRefCount } from "../types.js";
+import { logger } from "../logger.js";
 
 export async function getImageRefCount(kv: StateKV, filePath: string): Promise<number> {
   const count = await kv.get<number>(KV.imageRefs, filePath);
@@ -68,4 +69,16 @@ export async function decrementImageRef(kv: StateKV, sdk: IIIClient, filePath: s
       await kv.set(KV.imageRefs, filePath, current - 1);
     }
   });
+}
+
+export async function releaseImageRef(kv: StateKV, sdk: IIIClient, ownerId: string, filePath: string): Promise<void> {
+  try {
+    await decrementImageRef(kv, sdk, filePath);
+  } catch (err) {
+    logger.warn("Image reference release failed after delete", {
+      ownerId,
+      imageRef: filePath,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 }

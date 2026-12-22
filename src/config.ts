@@ -616,6 +616,31 @@ export function getConsolidationIntervalMs(): number {
   return Number.isFinite(raw) && raw > 0 ? raw : CONSOLIDATION_INTERVAL_DEFAULT_MS;
 }
 
+export const REFLECT_BUDGET_DEFAULT_MS = 600_000;
+export const REFLECT_BUDGET_MIN_MS = 60_000;
+export const REFLECT_BUDGET_MAX_MS = 24 * 60 * 60 * 1000;
+
+export function getReflectBudgetMs(): number {
+  const parsed = safeParseInt(getMergedEnv()["AGENTMEMORY_REFLECT_BUDGET_MS"], REFLECT_BUDGET_DEFAULT_MS);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return REFLECT_BUDGET_DEFAULT_MS;
+  return Math.min(Math.max(parsed, REFLECT_BUDGET_MIN_MS), REFLECT_BUDGET_MAX_MS);
+}
+
+export const AUTO_FORGET_INTERVAL_DEFAULT_MS = 3600000;
+export const AUTO_FORGET_INTERVAL_MIN_MS = 60000;
+export const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+export function getAutoForgetIntervalMs(): number {
+  const raw = getMergedEnv()["AUTO_FORGET_INTERVAL_MS"]?.trim();
+  if (!raw) return AUTO_FORGET_INTERVAL_DEFAULT_MS;
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed) && parsed >= AUTO_FORGET_INTERVAL_MIN_MS && parsed <= MAX_TIMER_DELAY_MS) return Math.floor(parsed);
+  process.stderr.write(
+    `[agentmemory] AUTO_FORGET_INTERVAL_MS=${JSON.stringify(raw)} is not a number of milliseconds between ${AUTO_FORGET_INTERVAL_MIN_MS} and ${MAX_TIMER_DELAY_MS}; using ${AUTO_FORGET_INTERVAL_DEFAULT_MS}.\n`,
+  );
+  return AUTO_FORGET_INTERVAL_DEFAULT_MS;
+}
+
 export function getConsolidationDecayDays(): number {
   return safeParseInt(getMergedEnv()["CONSOLIDATION_DECAY_DAYS"], 30);
 }

@@ -58,6 +58,7 @@ export const SCOPE_CLASS = {
   crystals: "paged-only",
   lessons: "paged-only",
   insights: "paged-only",
+  reflectClusters: "paged-only",
   graphEdgeHistory: "paged-only",
   enrichedChunks: "bounded",
   latentEmbeddings: "bounded",
