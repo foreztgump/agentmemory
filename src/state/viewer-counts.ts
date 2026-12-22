@@ -35,6 +35,9 @@ const MAX_LOAD_ATTEMPTS = 2;
 let counts: ViewerCounts | null = null;
 let loading: Promise<ViewerCounts> | null = null;
 let changedWhileLoading = false;
+/** Rows that changed during the current read, by scope and id, in their latest state (null once deleted). */
+const changedRows = new Map<string, Map<string, unknown>>();
+let changedGraphStats: GraphSnapshot["stats"] | null | undefined;
 let emitter: ((counts: ViewerCounts) => void) | null = null;
 let emitTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -61,6 +64,28 @@ async function listOrEmpty<T>(kv: StateKV, scope: string): Promise<T[]> {
   return Array.isArray(rows) ? rows : [];
 }
 
+function rowId(row: unknown): string | undefined {
+  const id = (row as { id?: unknown } | null | undefined)?.id;
+  return typeof id === "string" ? id : undefined;
+}
+
+/**
+ * A row that changed during the read may be in `rows` in its old state, its new one, or not at all.
+ * Its latest state replaces it, so each row counts once whichever the read saw.
+ */
+function withChangedRows<T>(scope: string, rows: T[]): T[] {
+  const changed = changedRows.get(scope);
+  if (!changed) return rows;
+  const unchanged = rows.filter((row) => !changed.has(rowId(row) ?? ""));
+  return unchanged.concat([...changed.values()].filter(Boolean) as T[]);
+}
+
+function forgetChanges(): void {
+  changedWhileLoading = false;
+  changedRows.clear();
+  changedGraphStats = undefined;
+}
+
 export async function readViewerGraphMetadata(kv: StateKV): Promise<{
   generation: string | null;
   stats: GraphSnapshot["stats"] | null;
@@ -85,7 +110,7 @@ export async function readViewerGraphMetadata(kv: StateKV): Promise<{
 }
 
 async function readCounts(kv: StateKV): Promise<ViewerCounts> {
-  const [sessions, memories, lessons, actions, crystals, semantic, procedural, graph] =
+  const [sessionRows, memoryRows, lessonRows, actionRows, crystalRows, semanticRows, proceduralRows, graph] =
     await Promise.all([
       listOrEmpty<Session>(kv, KV.sessions),
       listOrEmpty<Memory>(kv, KV.memories),
@@ -96,21 +121,22 @@ async function readCounts(kv: StateKV): Promise<ViewerCounts> {
       listOrEmpty<unknown>(kv, KV.procedural),
       readViewerGraphMetadata(kv).catch(() => null),
     ]);
-  const scopedSessions = sessions.filter(inAgentScope);
-  const scopedMemories = memories.filter(inAgentScope);
+  const scopedSessions = withChangedRows(KV.sessions, sessionRows).filter(inAgentScope);
+  const scopedMemories = withChangedRows(KV.memories, memoryRows).filter(inAgentScope);
+  const graphStats = changedGraphStats === undefined ? graph?.stats : changedGraphStats;
   return {
     sessions: scopedSessions.length,
     activeSessions: scopedSessions.filter((s) => s.status === "active").length,
     observations: scopedSessions.reduce((sum, s) => sum + (s.observationCount || 0), 0),
     memories: scopedMemories.length,
     latestMemories: scopedMemories.filter((m) => m.isLatest !== false).length,
-    lessons: lessons.filter(isLiveLesson).length,
-    actions: actions.length,
-    crystals: crystals.length,
-    semantic: semantic.length,
-    procedural: procedural.length,
-    graphNodes: graph?.stats?.totalNodes ?? null,
-    graphEdges: graph?.stats?.totalEdges ?? null,
+    lessons: withChangedRows(KV.lessons, lessonRows).filter(isLiveLesson).length,
+    actions: withChangedRows(KV.actions, actionRows).length,
+    crystals: withChangedRows(KV.crystals, crystalRows).length,
+    semantic: withChangedRows(KV.semantic, semanticRows).length,
+    procedural: withChangedRows(KV.procedural, proceduralRows).length,
+    graphNodes: graphStats?.totalNodes ?? null,
+    graphEdges: graphStats?.totalEdges ?? null,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -121,16 +147,17 @@ export async function getViewerCounts(kv: StateKV): Promise<ViewerCounts> {
     if (counts) return { ...counts };
   }
   if (!loading) {
+    forgetChanges();
     loading = (async () => {
       let result = await readCounts(kv);
       for (let attempt = 1; attempt < MAX_LOAD_ATTEMPTS && changedWhileLoading; attempt++) {
-        changedWhileLoading = false;
+        forgetChanges();
         result = await readCounts(kv);
       }
-      // A second concurrent change can exhaust the bounded refresh attempts.
+      // A second concurrent invalidation can exhaust the bounded refresh attempts.
       // Return this read, but let the next request refresh instead of caching it.
       counts = changedWhileLoading ? null : result;
-      changedWhileLoading = false;
+      forgetChanges();
       return result;
     })().finally(() => {
       loading = null;
@@ -148,11 +175,20 @@ function scheduleEmit(): void {
   if (typeof emitTimer === "object" && emitTimer && "unref" in emitTimer) emitTimer.unref();
 }
 
-function applyDelta(apply: (current: ViewerCounts) => boolean): void {
-  if (!counts) {
-    if (loading) changedWhileLoading = true;
+function holdRowChange(scope: string, before: unknown, after: unknown): void {
+  if (counts || !loading) return;
+  const id = rowId(after) ?? rowId(before);
+  if (id === undefined) {
+    changedWhileLoading = true;
     return;
   }
+  const changed = changedRows.get(scope);
+  if (changed) changed.set(id, after ?? null);
+  else changedRows.set(scope, new Map([[id, after ?? null]]));
+}
+
+function applyDelta(apply: (current: ViewerCounts) => boolean): void {
+  if (!counts) return;
   if (!apply(counts)) return;
   counts.updatedAt = new Date().toISOString();
   scheduleEmit();
@@ -163,6 +199,7 @@ function presence(before: unknown, after: unknown): number {
 }
 
 export function noteSessionChange(before: Session | null | undefined, after: Session | null | undefined): void {
+  holdRowChange(KV.sessions, before, after);
   const prev = inAgentScope(before) ? before : null;
   const next = inAgentScope(after) ? after : null;
   applyDelta((c) => {
@@ -178,6 +215,7 @@ export function noteSessionChange(before: Session | null | undefined, after: Ses
 }
 
 export function noteMemoryChange(before: Memory | null | undefined, after: Memory | null | undefined): void {
+  holdRowChange(KV.memories, before, after);
   const prev = inAgentScope(before) ? before : null;
   const next = inAgentScope(after) ? after : null;
   applyDelta((c) => {
@@ -191,6 +229,7 @@ export function noteMemoryChange(before: Memory | null | undefined, after: Memor
 }
 
 export function noteRowChange(kind: CountedKind, before: unknown, after: unknown): void {
+  holdRowChange(KV[kind], before, after);
   const alive = (row: unknown) =>
     kind === "lessons" ? isLiveLesson(row as Lesson | null | undefined) : Boolean(row);
   applyDelta((c) => {
@@ -202,6 +241,7 @@ export function noteRowChange(kind: CountedKind, before: unknown, after: unknown
 }
 
 export function noteGraphStats(stats: GraphSnapshot["stats"] | null | undefined): void {
+  if (loading && !counts) changedGraphStats = stats ?? null;
   applyDelta((c) => {
     const nodes = stats?.totalNodes ?? null, edges = stats?.totalEdges ?? null;
     if (c.graphNodes === nodes && c.graphEdges === edges) return false;
@@ -214,7 +254,7 @@ export function noteGraphStats(stats: GraphSnapshot["stats"] | null | undefined)
 export function resetViewerCounts(): void {
   counts = null;
   loading = null;
-  changedWhileLoading = false;
+  forgetChanges();
   emitter = null;
   if (emitTimer) clearTimeout(emitTimer);
   emitTimer = null;
