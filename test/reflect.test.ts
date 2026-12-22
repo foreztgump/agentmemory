@@ -817,6 +817,30 @@ describe("mem::reflect under a time budget and with skipUnchanged", () => {
     expect(called[3]).toBe(called[0]);
   });
 
+  it("reaches every topic when there are more than one run looks through", async () => {
+    const TOPICS = 60;
+    const topicSdk = mockSdk();
+    const topicKv = mockKV();
+    await initializeGraphIndex(topicKv as never, { status: "ready" });
+    const called: string[] = [];
+    const summarize = vi.fn(async (_system: string, prompt: string) => {
+      called.push(prompt.match(/topic\d+x/)![0]);
+      return ABSTAIN;
+    });
+    registerReflectFunctions(topicSdk as never, topicKv as never, { name: "test", compress: vi.fn(), summarize } as never);
+    for (let t = 0; t < TOPICS; t++) {
+      for (const n of [1, 2, 3]) {
+        await topicKv.set(KV.semantic, `sem_${t}_${n}`, makeSemantic(`topic${t}x subject${t}x note${n}`, `sem_${t}_${n}`));
+      }
+    }
+    for (let run = 0; run < TOPICS / 3; run++) {
+      const before = called.length;
+      await topicSdk.trigger("mem::reflect", { maxClusters: 3, skipUnchanged: true });
+      expect(called.length - before).toBe(3);
+    }
+    expect(new Set(called).size).toBe(TOPICS);
+  });
+
   it("takes turns between clusters that all keep failing", async () => {
     const called: string[] = [];
     let now = Date.now();

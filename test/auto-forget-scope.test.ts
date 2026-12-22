@@ -129,15 +129,34 @@ describe("auto-forget contradiction scope", () => {
     expect(r.oldIsLatest).toBe(false);
   });
 
-  it("treats an unscoped legacy memory as a project wildcard", async () => {
-    const r = await runContradictions({}, { project: "alpha" });
+  it.each([
+    ["older", {}, { project: "alpha" }],
+    ["newer", { project: "alpha" }, {}],
+  ])("keeps both memories when the %s one names no project", async (_which, older, newer) => {
+    const r = await runContradictions(older, newer);
+    expect(r.contradictions).toBe(0);
+    expect(r.oldIsLatest).toBe(true);
+  });
+
+  it("supersedes the older memory when neither names a project", async () => {
+    const r = await runContradictions({}, {});
     expect(r.contradictions).toBe(1);
     expect(r.oldIsLatest).toBe(false);
+  });
+
+  it("never retires a memory against itself when its concepts differ only in case", async () => {
+    const sdk = mockSdk();
+    const kv = mockKV();
+    registerAutoForgetFunction(sdk as never, kv as never);
+    await kv.set("mem:memories", "mem_only", makeMemory({ id: "mem_only", concepts: ["Deployment", "deployment"] }));
+    const result = await sdk.trigger("mem::auto-forget", {});
+    expect(result).toMatchObject({ contradictions: [] });
+    expect((await kv.get<Memory>("mem:memories", "mem_only"))!.isLatest).toBe(true);
   });
 });
 
 describe("sharesMemoryScope", () => {
-  it("matches the rule used by remember and auto-forget", () => {
+  it("matches the rule used by remember", () => {
     expect(sharesMemoryScope({}, {})).toBe(true);
     expect(sharesMemoryScope({ project: "a" }, {})).toBe(true);
     expect(sharesMemoryScope({ project: "a" }, { project: "b" })).toBe(false);
