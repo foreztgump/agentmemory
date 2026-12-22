@@ -616,6 +616,15 @@ export function getConsolidationIntervalMs(): number {
   return Number.isFinite(raw) && raw > 0 ? raw : CONSOLIDATION_INTERVAL_DEFAULT_MS;
 }
 
+export const REFLECT_BUDGET_DEFAULT_MS = 600_000;
+export const REFLECT_BUDGET_MIN_MS = 60_000;
+
+export function getReflectBudgetMs(): number {
+  const parsed = safeParseInt(getMergedEnv()["AGENTMEMORY_REFLECT_BUDGET_MS"], REFLECT_BUDGET_DEFAULT_MS);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return REFLECT_BUDGET_DEFAULT_MS;
+  return Math.max(parsed, REFLECT_BUDGET_MIN_MS);
+}
+
 export function getConsolidationDecayDays(): number {
   return safeParseInt(getMergedEnv()["CONSOLIDATION_DECAY_DAYS"], 30);
 }
