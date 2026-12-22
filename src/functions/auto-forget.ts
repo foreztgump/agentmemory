@@ -3,7 +3,7 @@ import { markCaptureEventDeleted } from "../capture/event-record.js";
 import type { Memory, CompressedObservation, Session } from "../types.js";
 import { KV } from "../state/schema.js";
 import { StateKV, collectAll } from "../state/kv.js";
-import { supersededAt } from "../state/memory-utils.js";
+import { deleteMemoryUnderLock, sharesMemoryScope, supersededAt } from "../state/memory-utils.js";
 import { withKeyedLock } from "../state/keyed-mutex.js";
 import { unindexObservationSession } from "../state/obs-index.js";
 import { recordAudit } from "./audit.js";
@@ -32,7 +32,7 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
     async (data: { dryRun?: boolean }): Promise<AutoForgetResult> => {
       const dryRun = data?.dryRun ?? false;
       const now = Date.now();
-      const { decrementImageRef } = await import("./image-refs.js");
+      const { releaseImageRef } = await import("./image-refs.js");
 
       const result: AutoForgetResult = {
         ttlExpired: [],
@@ -49,23 +49,24 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
           if (mem.forgetAfter) {
             const expiry = new Date(mem.forgetAfter).getTime();
             if (now > expiry) {
-              result.ttlExpired.push(mem.id);
               deletedIds.add(mem.id);
               if (!dryRun) {
-                if (mem.imageRef) {
-                  await decrementImageRef(kv, sdk, mem.imageRef);
-                }
-                await kv.delete(KV.memories, mem.id);
+                const removed = await deleteMemoryUnderLock(kv, KV.memories, mem.id, (current) =>
+                  now > Date.parse(current.forgetAfter ?? ""),
+                );
+                if (!removed) continue;
                 facetIds.add(mem.id);
+                getSearchIndex().remove(mem.id);
+                vectorIndexRemove(mem.id);
+                if (removed.imageRef) await releaseImageRef(kv, sdk, mem.id, removed.imageRef);
                 await recordAudit(kv, "delete", "mem::auto-forget", [mem.id], {
                   resource: "memory",
                   reason: "auto-forget TTL",
-                  timestamp: mem.forgetAfter,
+                  timestamp: removed.forgetAfter,
                 });
                 await deleteAccessLog(kv, mem.id);
-                getSearchIndex().remove(mem.id);
-                vectorIndexRemove(mem.id);
               }
+              result.ttlExpired.push(mem.id);
             }
           }
         }
@@ -115,6 +116,9 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
                 : `${memIds[j]}|${memIds[i]}`;
             if (compared.has(key)) continue;
             compared.add(key);
+            const memA = memById.get(memIds[i])!;
+            const memB = memById.get(memIds[j])!;
+            if (!sharesMemoryScope(memA, memB)) continue;
 
             const setA = tokenCache.get(memIds[i])!;
             const setB = tokenCache.get(memIds[j])!;
@@ -128,8 +132,6 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
               intersection / (setA.size + setB.size - intersection);
 
             if (sim > CONTRADICTION_THRESHOLD) {
-              const memA = memById.get(memIds[i])!;
-              const memB = memById.get(memIds[j])!;
               result.contradictions.push({
                 memoryA: memA.id,
                 memoryB: memB.id,
@@ -137,16 +139,33 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
               });
 
               if (!dryRun) {
-                const older =
+                const [older, newer] =
                   new Date(memA.createdAt).getTime() <
                     new Date(memB.createdAt).getTime()
-                    ? memA
-                    : memB;
-                older.isLatest = false;
-                older.updatedAt = supersededAt(older.updatedAt, new Date().toISOString());
-                await kv.set(KV.memories, older.id, older);
-                getSearchIndex().remove(older.id);
-                vectorIndexRemove(older.id);
+                    ? [memA, memB]
+                    : [memB, memA];
+                // Both are re-read: an edit since the snapshot may have changed the pair, and a newer memory
+                // that was itself retired (perhaps by one in another project) must not retire this one.
+                const superseded = await withKeyedLock("mem:remember", async () => {
+                  const [current, replacement] = await Promise.all([
+                    kv.get<Memory>(KV.memories, older.id),
+                    kv.get<Memory>(KV.memories, newer.id),
+                  ]);
+                  if (
+                    !current || current.isLatest === false || current.content !== older.content ||
+                    !replacement || replacement.isLatest === false || replacement.content !== newer.content ||
+                    !sharesMemoryScope(current, replacement)
+                  ) return false;
+                  await kv.set(KV.memories, older.id, {
+                    ...current,
+                    isLatest: false,
+                    updatedAt: supersededAt(current.updatedAt, new Date().toISOString()),
+                  });
+                  getSearchIndex().remove(older.id);
+                  vectorIndexRemove(older.id);
+                  return true;
+                });
+                if (!superseded) continue;
                 await recordAudit(kv, "forget", "mem::auto-forget", [older.id], {
                   resource: "memory",
                   reason: "auto-forget contradiction",
@@ -196,9 +215,9 @@ export function registerAutoForgetFunction(sdk: IIIClient, kv: StateKV): void {
               }
               if (removed) {
                 await unindexObservationSession(kv, obs.id).catch(() => {});
-                if (removed.imageData) await decrementImageRef(kv, sdk, removed.imageData);
+                if (removed.imageData) await releaseImageRef(kv, sdk, obs.id, removed.imageData);
                 if (removed.imageRef && removed.imageRef !== removed.imageData) {
-                  await decrementImageRef(kv, sdk, removed.imageRef);
+                  await releaseImageRef(kv, sdk, obs.id, removed.imageRef);
                 }
                 await recordAudit(kv, "delete", "mem::auto-forget", [obs.id], {
                   resource: "observation",

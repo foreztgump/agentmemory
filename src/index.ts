@@ -23,6 +23,7 @@ import {
   isGraphCompactOnBootEnabled,
   getSessionSweepStaleHours,
   getFinalizeIdleMs,
+  getAutoForgetIntervalMs,
 } from "./config.js";
 import {
   createProvider,
@@ -697,7 +698,7 @@ async function main() {
     setGraphCompactBootDisabled();
   }
 
-  const autoForgetIntervalMs = parseInt(process.env.AUTO_FORGET_INTERVAL_MS || "3600000", 10);
+  const autoForgetIntervalMs = getAutoForgetIntervalMs();
   const consolidationIntervalMs = getConsolidationIntervalMs();
 
   if (process.env.AUTO_FORGET_ENABLED !== "false") {
